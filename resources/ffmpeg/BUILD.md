@@ -1,5 +1,33 @@
 # 内置 FFmpeg（H.264）—— 构建与放置说明
 
+## 当前随包内置的版本（2026-12-16）
+本目录四个 DLL 是 **FFmpeg 7.1.1 极简 MSVC x64 构建**，随 `Yuhub.exe` 一起分发，
+首次开共享不再从网上下载 77MB 的完整 FFmpeg 包：
+
+| 文件 | 大小 | 作用 |
+|---|---|---|
+| `avcodec-61.dll` | 3.2 MB | H.264 解码 + `h264_mf` 编码（Windows 自带 Media Foundation） |
+| `avutil-59.dll` | 2.0 MB | FFmpeg 基础库 |
+| `swscale-8.dll` | 1.5 MB | BGRA ↔ NV12/YUV420P |
+| `swresample-5.dll` | 0.8 MB | avcodec 的依赖 |
+
+合计约 **7.6 MB**，LGPL-2.1+；许可证全文见 `COPYING.LGPL`，这些 DLL 可以被用户替换
+（放到 `%LOCALAPPDATA%\Yuhub\ffmpeg` 即可优先使用）。打包后路径为
+`_MEIPASS/resources/ffmpeg`，可用 `Yuhub.exe --codec-selftest <结果json>` 验证
+「找得到 → 加载得了 → 编码→解码往返成功」。
+
+构建要点（源码 FFmpeg 7.1.1，MSVC 14.44 + Windows SDK 10.0.22621，MSYS2 make/nasm）：
+`--toolchain=msvc --disable-everything --disable-programs --disable-avformat
+--disable-avdevice --disable-avfilter --disable-postproc --disable-network
+--disable-autodetect --disable-static --enable-shared --enable-mediafoundation
+--enable-swscale --enable-decoder=h264 --enable-parser=h264 --enable-encoder=h264_mf`
+（MSYS2 下 `--disable-autodetect` 会连 MediaFoundation 一起关掉，必须显式
+`--enable-mediafoundation`；H264_SEI 还需把 `aom_film_grain.o` 加进
+`libavcodec/Makefile` 的 `OBJS-$(CONFIG_H264_SEI)`，否则链接报
+`ff_aom_uninit_film_grain_params` 未解析。）
+
+---
+
 分屏的 H.264 编解码靠 **`avcodec` + `avutil` + `swscale`** 三个 DLL——不过
 **现成的完整构建**里 `avcodec` 常常还依赖 `swresample`，所以下载/解压链路
 （`ffmpeg_pack.KEEP_PREFIXES`）会**一并带上这四个**。

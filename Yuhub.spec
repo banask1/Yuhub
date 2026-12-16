@@ -11,6 +11,7 @@ a = Analysis(
     #      + 加速内核 / easytier + 窗口图标 resources/app.ico
     datas=[('assets', 'assets'),
            ('resources/app.ico', 'resources'),
+           ('resources/ffmpeg', 'resources/ffmpeg'),
            ('accel-framework/out/YuhubAccel.exe', 'accel'),
            ('resources/easytier', 'easytier')],
     # 动态 import（try: from xxx import …）PyInstaller 静态分析收不到，必须显式列
@@ -18,6 +19,7 @@ a = Analysis(
         'live_monitor', 'memopt', 'cleaner', 'uninstaller',
         'hardware', 'gpu_sensors', 'sysinfo', 'etier', 'downloader',
         'updater', 'update_ui', 'update_selftest', 'single_events',
+        'codec_selftest', 'ffmpeg_pack', 'h264codec',
     ],
     hookspath=[],
     hooksconfig={},

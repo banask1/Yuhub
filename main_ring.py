@@ -287,6 +287,7 @@ HOME_OPTIONS = [
     ("开机自启", "登录系统后自动启动 Yuhub"),
     ("允许后台运行", "关闭窗口时收进系统托盘继续运行"),
     ("检查更新", "联网检测并下载新版本"),
+    ("平刷当前版本", "从 GitHub 下载同版本 exe 覆盖安装（修复损坏/组件缺失）"),
     ("关于 Yuhub", "版本信息与项目地址"),
 ]
 
@@ -5369,8 +5370,8 @@ class MainRing(QWidget):
         if action == "update":
             self._start_update_download(info)
 
-    def _start_update_download(self, info):
-        """下载更新包（后台线程），完成后交给两步改名替换器。"""
+    def _start_update_download(self, info, mode="update"):
+        """下载更新/平刷包（后台线程），完成后交给两步改名替换器。"""
         import threading
         from PySide6.QtCore import QObject
         try:
@@ -5381,9 +5382,10 @@ class MainRing(QWidget):
             return
 
         tag = getattr(info, "tag", "") or ""
+        label = "平刷" if mode == "refresh" else "更新"
         try:
-            updater.log_event("开始下载更新包：%s（%s，%s 字节）"
-                              % (tag, getattr(info, "asset_name", ""),
+            updater.log_event("开始下载%s包：%s（%s，%s 字节）"
+                              % (label, tag, getattr(info, "asset_name", ""),
                                  getattr(info, "asset_size", 0)))
         except Exception:                              # noqa: BLE001
             pass
@@ -5572,6 +5574,108 @@ class MainRing(QWidget):
         self._set_toast("正在检查更新…")
         self._check_update_silent(source="manual")
 
+    def _repair_current_version(self):
+        """首页「平刷当前版本」：从 GitHub 取同 tag 的 exe 覆盖安装。
+
+        与「检查更新」的区别：这里按当前版本号精确取 release/tags/<tag>，
+        不会升级也不会降级；用于修复文件损坏、组件缺失或更新后异常。
+        远端 tag/size/sha256 任一不满足就拒绝，不让用户平刷到不明文件。
+        """
+        import threading
+        from PySide6.QtCore import QObject
+        try:
+            import updater
+            from version import VERSION, VERSION_LABEL
+            from update_ui import RefreshCurrentDialog
+        except Exception as exc:                       # noqa: BLE001
+            self._set_toast("更新组件不可用：%s" % exc)
+            return
+
+        tag = "v" + str(VERSION).lstrip("v")
+        try:
+            updater.log_event("首页触发平刷当前版本：%s" % tag)
+        except Exception:                              # noqa: BLE001
+            pass
+        self._set_toast("正在查询 %s 的官方安装包…" % tag)
+
+        class _Bridge(QObject):
+            found = Signal(object)
+            failed = Signal(str)
+
+        bridge = _Bridge()
+        state = {"done": False, "info": None, "err": ""}
+
+        def on_found(i):
+            state["info"] = i
+            state["done"] = True
+
+        def on_failed(e):
+            state["err"] = e
+            state["done"] = True
+
+        bridge.found.connect(on_found)
+        bridge.failed.connect(on_failed)
+
+        def work():
+            try:
+                info, err = updater.fetch_release_by_tag(tag)
+                if err:
+                    bridge.failed.emit("查询失败：" + err)
+                elif info is None:
+                    bridge.failed.emit("GitHub 上没有找到 %s 的发布包" % tag)
+                elif (getattr(info, "tag", "") or "") != tag:
+                    bridge.failed.emit("远端版本 %s 与本机 %s 不一致，已拒绝平刷"
+                                       % (getattr(info, "tag", ""), tag))
+                elif not getattr(info, "asset_url", ""):
+                    bridge.failed.emit("该版本没有可下载的 Yuhub.exe")
+                elif not getattr(info, "sha256", ""):
+                    bridge.failed.emit("该版本的发布包没有 sha256 摘要，已拒绝平刷")
+                else:
+                    bridge.found.emit(info)
+            except Exception as exc:                   # noqa: BLE001
+                bridge.failed.emit("查询异常：%s" % exc)
+
+        threading.Thread(target=work, name="YuhubRepairLookup",
+                         daemon=True).start()
+
+        timer = QTimer(self)
+        t0 = time.time()
+
+        def poll():
+            if not state["done"] and time.time() - t0 < 30.0:
+                return
+            timer.stop()
+            self._repair_lookup = None          # 允许 GC
+            if state["err"]:
+                try:
+                    updater.log_event("平刷查询失败：%s" % state["err"])
+                except Exception:                # noqa: BLE001
+                    pass
+                self._set_toast(state["err"])
+                return
+            info = state["info"]
+            if info is None:
+                self._set_toast("平刷查询超时，请稍后重试")
+                return
+            try:
+                dlg = RefreshCurrentDialog(info, VERSION_LABEL, parent=self)
+                dlg.exec()
+                action = getattr(dlg, "action", "cancel")
+            except Exception as exc:               # noqa: BLE001
+                self._set_toast("平刷确认框失败：%s" % exc)
+                return
+            try:
+                updater.log_event("平刷确认框选择：%s"
+                                  % ("立即平刷" if action == "refresh" else "取消"))
+            except Exception:                      # noqa: BLE001
+                pass
+            if action == "refresh":
+                self._start_update_download(info, mode="refresh")
+
+        timer.timeout.connect(poll)
+        timer.start(100)
+        self._repair_lookup = (timer, bridge, state)   # 防 GC
+
     def _accel_exe(self):
         for p in (os.path.join(HERE, "accel", "YuhubAccel.exe"),
                   os.path.join(HERE, "accel-framework", "out", "YuhubAccel.exe")):
@@ -5726,35 +5830,16 @@ class MainRing(QWidget):
             self._set_toast("已关闭虚拟房间")
             self.update()
             return
-        # H.264 组件：按需下载目录 / 系统可用 / 内置
-        ok = False
+        # H.264 编解码 DLL 已随 exe 内置（resources/ffmpeg，LGPL 极简构建约 7.6MB），
+        # 不再首次开启时去网上拉 77MB 的完整 FFmpeg 包。
         try:
-            import ffmpeg_pack
-            ok = bool(ffmpeg_pack.installed())
-        except Exception:                              # noqa: BLE001
-            pass
-        if not ok:
-            try:
-                from h264codec import available
-                ok = bool(available())
-            except Exception:                          # noqa: BLE001
-                ok = False
-        if not ok:
-            ok = os.path.isfile(os.path.join(HERE, "resources", "ffmpeg", "ffmpeg.exe"))
-        if not ok:
-            self._set_toast("首次开启需下载 H.264 组件（约 77MB），正在后台下载…")
-            import threading
-
-            def dl():
-                try:
-                    import ffmpeg_pack
-                    ffmpeg_pack.ensure_installed()
-                    self._set_toast("H.264 组件已就绪，再点「开启房间」即可")
-                except Exception as exc:               # noqa: BLE001
-                    self._set_toast("组件下载失败：%s" % exc)
-                self.update()
-
-            threading.Thread(target=dl, daemon=True).start()
+            import h264codec
+            if not h264codec.available():
+                self._set_toast("H.264 内置组件不可用：%s；请检查安装包完整性"
+                                % h264codec.describe())
+                return
+        except Exception as exc:                       # noqa: BLE001
+            self._set_toast("H.264 内置组件加载失败：%s" % exc)
             return
         try:
             from screenshare import make_token
@@ -7218,6 +7303,8 @@ class MainRing(QWidget):
                             elif k == 5:
                                 self._check_update()
                             elif k == 6:
+                                self._repair_current_version()
+                            elif k == 7:
                                 self._about = True
                                 self.update()
                             return

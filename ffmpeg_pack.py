@@ -1,25 +1,14 @@
 # -*- coding: utf-8 -*-
-"""FFmpeg（H.264）组件的**按需下载**：单 exe 也能用上 H.264。
+"""FFmpeg（H.264）组件包：内置 DLL 的备用安装/手动修复工具。
 
-为什么是"按需下载"而不是打进 exe
---------------------------------
-用户要"单 exe 就能实现全部功能"，同时要求体积小（项目历史上为 63MB vs
-270MB 拉扯过）。FFmpeg 的极简自编译约 4~6MB，但**本机没有 C 工具链**编不出
-来；现成通用包是 76~114MB，打进去 exe 会翻倍。所以采用项目里已有的成熟
-模式 —— **和 EasyTier 组件一样：本体不背，首次使用时后台下载**：
+2026-12-16 起 H.264 编解码 DLL 已**随 exe 内置**在 `resources/ffmpeg/`
+（FFmpeg 7.1.1 极简 MSVC 构建，约 7.6MB：h264 解码 + h264_mf 编码 +
+swscale，LGPL），首次开房间不再下载 77MB 的完整 FFmpeg 包。
 
-    单 exe（47.7MB）→ 首次开共享 → 后台下载组件包 → 解压到
-    %LOCALAPPDATA%\\Yuhub\\ffmpeg → 之后离线可用，H.264 生效
-
-URL 清单按顺序尝试（镜像失败自动落到下一个），与 `etier._EASYTIER_...`
-同一套路。**默认指向 BtbN 的 LGPL shared 包（约 77MB）**：它是目前最可靠
-的公开源（含 `h264_mf`，LGPL 许可干净）。等用户按
-`resources/ffmpeg/BUILD.md` 编出 4~6MB 的极简包并发布后，把这个列表换成
-自己的 Release 地址即可 —— 下载体积从 77MB 缩到几 MB，**代码零改动**。
-
-只解压需要的 DLL（avcodec/avutil/swscale/swresample，按文件名前缀），
-其余（ffmpeg.exe、avformat、libavdevice…）原样丢弃 —— 通用包里 90% 的
-内容我们都用不到。
+本模块保留「下载完整包 → 只解出 avcodec/avutil/swscale/swresample」的能力，
+供手动修复/应急使用（`ensure_installed()`），主界面不再自动调用它。
+`h264codec.candidate_dirs()` 仍把 `%LOCALAPPDATA%\\Yuhub\\ffmpeg` 放在最前，
+方便不重新打包就替换一版 DLL 做测试。
 """
 
 import os

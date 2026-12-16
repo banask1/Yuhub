@@ -274,6 +274,68 @@ class UpdateAvailableDialog(_BaseDialog):
         self.accept()
 
 
+# ================================================================ 平刷同版本
+
+class RefreshCurrentDialog(_BaseDialog):
+    """首页「平刷当前版本」确认框：下载 GitHub 上同版本 exe 覆盖本机文件。"""
+
+    def __init__(self, info, current_version, parent=None):
+        super().__init__("平刷当前版本", parent)
+        self.info = info
+        self.action = "cancel"
+        self.setMinimumWidth(440)
+
+        ver = QFrame()
+        ver.setObjectName("Card")
+        vv = QVBoxLayout(ver)
+        vv.setContentsMargins(16, 12, 16, 12)
+        vv.setSpacing(4)
+        new_lbl = QLabel("安装包版本  %s（与本机一致）" % (info.tag or ""))
+        new_lbl.setObjectName("CardTitle")
+        vv.addWidget(new_lbl)
+        cur_lbl = QLabel("当前版本  %s" % current_version)
+        cur_lbl.setObjectName("CardDesc")
+        vv.addWidget(cur_lbl)
+        self.root.addWidget(ver)
+
+        note = QLabel(
+            "将从 GitHub 重新下载该版本的 Yuhub.exe，覆盖本机安装并重启。\n"
+            "适用于修复文件损坏、组件缺失或更新后异常；不会升级到其它版本。")
+        note.setObjectName("CardDesc")
+        note.setWordWrap(True)
+        self.root.addWidget(note)
+
+        if info.asset_size:
+            size_lbl = QLabel("安装包大小  %.1f MB" % (info.asset_size / 1048576.0))
+            size_lbl.setObjectName("CardDesc")
+            self.root.addWidget(size_lbl)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addStretch(1)
+        later = QPushButton("取消")
+        later.setObjectName("GhostButton")
+        later.setCursor(Qt.PointingHandCursor)
+        later.clicked.connect(self._on_cancel)
+        row.addWidget(later)
+        now = QPushButton("立即平刷")
+        now.setObjectName("PrimaryButton")
+        now.setCursor(Qt.PointingHandCursor)
+        now.clicked.connect(self._on_refresh)
+        row.addWidget(now)
+        self.root.addLayout(row)
+
+        QTimer.singleShot(0, self.center_on_parent)
+
+    def _on_cancel(self):
+        self.action = "cancel"
+        self.accept()
+
+    def _on_refresh(self):
+        self.action = "refresh"
+        self.accept()
+
+
 # ================================================================ 下载进度
 
 class UpdateProgressDialog(_BaseDialog):

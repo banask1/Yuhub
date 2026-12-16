@@ -277,6 +277,20 @@ if "--apply-update" in sys.argv:
         sys.exit(5)
 
 
+# 屏幕共享内置 H.264 组件自检（无窗口）：验证随包 DLL 能加载并完成编码→解码往返。
+# 用法： Yuhub.exe --codec-selftest <结果json路径>
+if "--codec-selftest" in sys.argv:
+    _idx = sys.argv.index("--codec-selftest")
+    _rest = sys.argv[_idx + 1:]
+    if len(_rest) != 1:
+        sys.exit(2)
+    try:
+        import codec_selftest
+        sys.exit(codec_selftest.run(_rest[0]))
+    except Exception:
+        sys.exit(5)
+
+
 # 自动更新自检模式（无窗口）：本地假更新源跑 检查→下载→校验→替换→回滚 全流程。
 # 用法： Yuhub.exe --update-selftest <结果json路径>
 if "--update-selftest" in sys.argv:
