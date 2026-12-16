@@ -1126,7 +1126,7 @@ def _test_checker_signals_connectable():
         return
 
     try:
-        from ui.update_ui import UpdateChecker
+        from update_ui import UpdateChecker
     except Exception as e:
         _add("能导入 UpdateChecker", False, str(e))
         return
@@ -1163,33 +1163,102 @@ def _test_checker_signals_connectable():
 
     # ---- 启动暗号的 UI 接线必须存在（2026-10-19 修复的核心 glue）----
     # 纯函数 wait_for_updater_ack 由 _test_ack_handshake 覆盖；这里钉住
-    # 主窗口那一层：_apply_update 之后必须走暗号等待，而不是直接退出。
+    # 主界面那一层：_apply_update 之后必须走暗号等待，而不是直接退出。
+    # 2026-12-16（1.2.0 新前端重写）把旧 ui.main_window.MainWindow 换成
+    # main_ring.MainRing，同时补齐 1.1.9 有、新前端一度缺失的弹窗/下载/
+    # 周期检查/日志接线。
     # ⚠️ 源码引用检查只在**源码态**做：冻结态只有 .pyc，inspect.getsource
     # 必然失败（那不是产品问题，是断言自己的局限）。
     try:
         import inspect
 
-        from ui.main_window import MainWindow
-        has_wait = callable(getattr(MainWindow,
+        from main_ring import MainRing
+        has_wait = callable(getattr(MainRing,
                                     "_await_updater_ack_then_quit", None))
-        _add("主窗口有暗号等待方法（_await_updater_ack_then_quit）",
+        _add("主界面有暗号等待方法（_await_updater_ack_then_quit）",
              has_wait, "存在=%s" % has_wait)
+        for meth in ("_on_periodic_update_tick", "_check_update_silent",
+                     "_on_update_found", "show_update_if_pending",
+                     "_prompt_update", "_start_update_download",
+                     "_apply_update", "_check_update"):
+            has = callable(getattr(MainRing, meth, None))
+            _add("主界面具备更新流程方法 %s" % meth, has, "存在=%s" % has)
+        # 弹窗/进度对话框类必须存在且是独立窗口
+        try:
+            from update_ui import UpdateAvailableDialog, UpdateProgressDialog
+            _add("发现新版本弹窗存在", callable(UpdateAvailableDialog), "")
+            _add("下载进度弹窗存在", callable(UpdateProgressDialog), "")
+        except Exception as e:                       # noqa: BLE001
+            _add("更新弹窗类可导入", False, repr(e))
         if getattr(sys, "frozen", False):
             _add("_apply_update 接线到暗号等待（冻结态验方法存在）",
                  has_wait, "冻结态无源码可查，方法存在=%s" % has_wait)
         else:
             try:
-                src = inspect.getsource(MainWindow._apply_update)
-            except Exception:  # noqa: BLE001
+                src = inspect.getsource(MainRing._apply_update)
+            except Exception:                        # noqa: BLE001
                 src = ""
             wired = ("_await_updater_ack_then_quit" in (src or "")
                      and "ack_file" in (src or ""))
             _add("_apply_update 接线到暗号等待（拿到确认才退出）", wired,
                  "源码引用=%s" % wired)
+            try:
+                psrc = inspect.getsource(MainRing._prompt_update)
+            except Exception:                        # noqa: BLE001
+                psrc = ""
+            _add("_prompt_update 弹出 UpdateAvailableDialog",
+                 "UpdateAvailableDialog" in (psrc or "")
+                 and ".exec()" in (psrc or ""), "源码检查")
+            try:
+                ssrc = inspect.getsource(MainRing._check_update_silent)
+            except Exception:                        # noqa: BLE001
+                ssrc = ""
+            _add("_check_update_silent 走 UpdateChecker 线程",
+                 "UpdateChecker" in (ssrc or ""), "源码检查")
+            try:
+                asrc = inspect.getsource(MainRing.__init__)
+            except Exception:                        # noqa: BLE001
+                asrc = ""
+            _add("启动静默检查 + 30 分钟周期定时器已接线",
+                 "QTimer.singleShot(2500, self._check_update_silent)" in asrc
+                 and "self._update_timer" in asrc, "源码检查")
     except Exception as e:
-        _add("主窗口暗号接线检查未崩溃", False, repr(e))
+        _add("主界面暗号接线检查未崩溃", False, repr(e))
 
 
+
+
+def _test_update_log():
+    """升级日志：log_event 必须真的落盘到 %LOCALAPPDATA%\\Yuhub\\update\\update.log。"""
+    old = os.environ.get("LOCALAPPDATA")
+    tmp = tempfile.mkdtemp(prefix="yuhub_logtest_")
+    try:
+        os.environ["LOCALAPPDATA"] = tmp
+        p = updater.update_log_path()
+        ok_path = bool(p) and os.path.normcase(p).endswith(
+            os.path.normcase(os.path.join("Yuhub", "update", "update.log")))
+        _add("update_log_path 指向 %LOCALAPPDATA%\\Yuhub\\update\\update.log",
+             ok_path, p)
+        updater.log_event("selftest 日志写入检查")
+        content = ""
+        try:
+            with io.open(p, "r", encoding="utf-8") as f:
+                content = f.read()
+        except Exception as e:                       # noqa: BLE001
+            content = "READ_FAIL:%r" % (e,)
+        _add("log_event 真实写入 update.log",
+             "selftest 日志写入检查" in content, content[-120:])
+        _add("update.log 与 replace.log 同目录",
+             os.path.dirname(updater.update_log_path())
+             == os.path.dirname(updater.updater_log_path()), "")
+    except Exception as e:                           # noqa: BLE001
+        _add("更新日志自检未崩溃", False, repr(e))
+    finally:
+        if old is None:
+            os.environ.pop("LOCALAPPDATA", None)
+        else:
+            os.environ["LOCALAPPDATA"] = old
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ================================================================ 入口
@@ -1255,6 +1324,7 @@ def run(out_path):
         _test_elevation_decision()
         _test_ack_handshake()
         _test_replace_fallbacks()
+        _test_update_log()
         _test_checker_signals_connectable()
 
     except Exception as e:

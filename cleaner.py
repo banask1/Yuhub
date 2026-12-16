@@ -1,7 +1,10 @@
 """Yuhub 空间清理引擎（Dism++ Data.xml 移植版）。
 
 规则来源：Dism++ 的 Data.xml（github.com/Chuyu-Team/Dism-Multi-language，
-MIT License, Copyright (c) 2016 Chuyu-Team）。本模块把其中 CleanCollection4
+MIT License, Copyright (c) 2016 Chuyu-Team）；以及 LightC
+（github.com/Chunyu33/light-c，LightC Source Available License v1.0，
+Copyright (c) 2026 Evan Lau，经用户确认按非商用许可移植其缓存分类/白名单/
+回收站与持久化数据保护逻辑）。本模块把其中 CleanCollection4
 的清理项逐条移植为 Python 规则表：General 类激活规则（RootPath + Query +
 Excluded + Applicable FileExist/RegExist）移植为声明式 Target，由下方的
 "规则解释器"统一扫描/删除；Custom 类过程用系统能力原生复刻（DISM 组件
@@ -40,6 +43,19 @@ Excluded + Applicable FileExist/RegExist）移植为声明式 Target，由下方
   Intel / D3DSCache 的着色器缓存是并列规则，本机没有哪个厂商的目录就
   展开为空、条目自动置灰；DISM / vssadmin / wevtutil 的输出解析对系统
   语言做了降级处理（utf-8 → gbk → latin-1，数字与单位恒为 ASCII）。
+
+2026-12-16（参考 LightC 的清理逻辑后补强）：
+  * 回收站统计改为与资源管理器同口径：只算当前用户 SID 下成对的
+    $I/$R 条目，体积取 $I 记录的原始大小（旧实现 measure 整个
+    $Recycle.Bin，会把孤儿 $I 和其他用户/无配对数据都算进去，虚高）；
+    清空优先走系统 API SHEmptyRecycleBinW，失败再回退脚本/手删。
+  * 新增 2 条高置信度现代缓存规则（不属于 Data.xml）：
+    - 浏览器缓存：Chrome / Edge / Brave / Firefox / Opera / 国产 Chromium
+      各 profile 的 Cache / Code Cache / GPUCache / ShaderCache 等；
+    - 应用缓存目录：用户 AppData 下目录名明确是 Cache / Code Cache /
+      GPUCache / Service Worker / npm-cache / .pnpm-store 等的可重建缓存，
+      显式跳过 Packages(MSIX)、EBWebView\\Default、Temp、Microsoft\\Windows
+      以及浏览器目录（避免与既有规则或 browser_cache 重复统计/删除）。
 
 2026-10-19 大修（1.1.7）：
   * query 语义修正：多个 query 是**并联**候选路径，单条里的 \\ 表示层级。
@@ -581,6 +597,200 @@ def _iter_matches(root_dir: str, tgt: Target, dyn_excl: list[str]):
             yield p
 
 
+# ---------------------------------------------------------------------------
+# 现代应用缓存（浏览器 / Electron / 包管理器）——按高置信度缓存目录名识别
+# ---------------------------------------------------------------------------
+# 只认目录名明确表达"缓存"语义的段，不按扩展名全盘扫。以下路径已由别的
+# 规则负责，这里必须跳过，避免跨规则重复统计/重复删除：
+#   %LOCALAPPDATA%\Temp / Packages(MSIX) / Microsoft\Windows\* / CrashDumps /
+#   D3DSCache / Intel\ShaderCache / 各浏览器目录（browser_cache 规则负责）。
+# EBWebView\Default 保存 WebView2 应用的持久化 Profile（Local Storage /
+# IndexedDB / 登录态），按整棵子树保护，不碰其中任何内容。
+_APP_CACHE_NAMES = frozenset({
+    "cache", "caches", "cache2", ".cache", "cache data",
+    "code cache", "gpucache", "shadercache", "grshadercache",
+    "graphitedawncache", "dawngraphitecache", "dawnwebgpucache",
+    "service worker", "media cache", "startupcache", "cache-tmp",
+    "crash reports", "npm-cache", "pnpm-cache", "cacheddata", ".pnpm-store",
+})
+_APP_CACHE_SKIP_SUFFIXES = (
+    r"\appdata\local\packages",
+    r"\appdata\local\temp",
+    r"\appdata\local\microsoft\windows",
+    r"\appdata\local\programs",
+    r"\appdata\local\crashdumps",
+    r"\appdata\local\d3dscache",
+    r"\appdata\local\intel\shadercache",
+    r"\appdata\local\yuhub",
+    r"\appdata\roaming\yuhub",
+    r"\ebwebview\default",
+)
+_APP_CACHE_BROWSER_MARKERS = (
+    r"\google\chrome", r"\microsoft\edge", r"\bravesoftware",
+    r"\mozilla\firefox", r"\opera software", r"\tencent\qqbrowser",
+    r"\360chrome", r"\360se6", r"\ucbrowser", r"\vivaldi",
+    r"\yandexbrowser", r"\centbrowser", r"\sogouexplorer",
+    r"\2345explorer", r"\liebao",
+)
+_APP_CACHE_DEPTH = 6
+
+
+def _app_cache_users_roots() -> list[str]:
+    """所有用户配置下的 AppData 三根（Local / Roaming / LocalLow）。"""
+    profiles = []
+    users_root = os.path.join(os.environ.get("SystemDrive", "C:") + "\\",
+                              "Users")
+    try:
+        for name in os.listdir(users_root):
+            if name.lower() in ("default", "public", "all users",
+                                "default user"):
+                continue
+            p = os.path.join(users_root, name)
+            if os.path.isdir(p):
+                profiles.append(p)
+    except OSError:
+        pass
+    prof = os.environ.get("USERPROFILE", "")
+    if prof and os.path.isdir(prof):
+        known = {os.path.normcase(p) for p in profiles}
+        if os.path.normcase(prof) not in known:
+            profiles.append(prof)
+    roots = []
+    for p in profiles:
+        for sub in (r"AppData\Local", r"AppData\Roaming", r"AppData\LocalLow"):
+            r = os.path.join(p, sub)
+            if os.path.isdir(r):
+                roots.append(r)
+    return roots
+
+
+# LightC deep_junk.rs / scan_engine.rs：WebView2 / MSIX 持久化数据目录。
+# 这些目录保存登录态、本地存储和站点索引，删除会导致应用丢数据/会话；
+# 扫描与删除共用的 plan 里统一拦，作为白名单跳过之外的第二道防线。
+_PERSISTENT_APP_PROFILE_MARKERS = (
+    "\\ebwebview\\default\\",
+    "\\local storage\\",
+    "\\indexeddb\\",
+    "\\session storage\\",
+    "\\databases\\",
+    "\\file system\\",
+    "\\shared_proto_db\\",
+    "\\shared dictionary\\",
+    "\\autofillaimodelcache\\",
+    "\\autofillstrikedatabase\\",
+    "\\budgetdatabase\\",
+    "\\browsingtopicssitedata",
+    "\\browsingtopicsstate",
+    "\\bookmarkmergedsurfaceordering",
+)
+
+
+def _is_persistent_app_profile_path(path) -> bool:
+    """是否为 WebView2 / MSIX 应用的持久化 Profile 数据（LightC 同款判定）。"""
+    s = str(path).replace("/", "\\").lower()
+    if "\\appdata\\local\\packages\\" not in s and "\\ebwebview\\" not in s:
+        return False
+    return any(m in s for m in _PERSISTENT_APP_PROFILE_MARKERS)
+
+
+def _app_cache_is_candidate(name_low: str, path_low: str) -> bool:
+    """目录名是否命中的应用缓存白名单。"""
+    if name_low in _APP_CACHE_NAMES:
+        return True
+    # Steam htmlcache / Epic webcache(_4430) 等非常规名字：限定在已知应用目录内
+    if "\\epicgameslauncher\\" in path_low and name_low.startswith("webcache"):
+        return True
+    return name_low in ("htmlcache", "webcache") and (
+        "\\steam\\" in path_low or "\\epicgameslauncher\\" in path_low)
+
+
+def _app_cache_discover(cancel=None) -> list[str]:
+    """遍历 AppData 三根，找出所有高置信度应用缓存目录（不进入命中目录）。"""
+    found: list[str] = []
+    temp_roots = set()
+    for var in ("TEMP", "TMP"):
+        v = os.environ.get(var, "")
+        if v:
+            try:
+                temp_roots.add(os.path.normpath(v).lower().rstrip("\\"))
+            except Exception:
+                pass
+    stack = [(r, 1) for r in _app_cache_users_roots()]
+    while stack:
+        if cancel and cancel():
+            break
+        d, depth = stack.pop()
+        try:
+            with os.scandir(_long_path(d)) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            p = entry.path
+            if p.startswith("\\\\?\\"):
+                p = p[4:]
+            if _is_self_meipass(p):
+                continue
+            lp = p.lower()
+            if any(lp == tr or lp.startswith(tr + "\\") for tr in temp_roots):
+                continue
+            if any(lp.endswith(m) for m in _APP_CACHE_SKIP_SUFFIXES):
+                continue
+            if any(m in lp for m in _APP_CACHE_BROWSER_MARKERS):
+                continue
+            if _app_cache_is_candidate(entry.name.lower(), lp):
+                found.append(p)
+                continue
+            if depth < _APP_CACHE_DEPTH:
+                stack.append((p, depth + 1))
+    found.sort(key=lambda s: s.lower())
+    return found
+
+
+def _browser_cache_targets() -> list[Target]:
+    """浏览器 profile 下的缓存目录（contents 模式：清空内容、保留目录）。"""
+    out: list[Target] = []
+    profile_caches = ("Cache", "Code Cache", "GPUCache", "ShaderCache",
+                      "Service Worker", "Media Cache", "ScriptCache")
+    top_caches = ("ShaderCache", "GrShaderCache", "GraphiteDawnCache",
+                  "DawnGraphiteCache", "DawnWebGPUCache")
+    chromium = [
+        r"Google\Chrome\User Data",
+        r"Microsoft\Edge\User Data",
+        r"BraveSoftware\Brave-Browser\User Data",
+        r"Tencent\QQBrowser\User Data",
+        r"360Chrome\Chrome\User Data",
+        r"360se6\User Data",
+        r"UCBrowser\User Data",
+        r"Vivaldi\User Data",
+        r"YandexBrowser\User Data",
+        r"CentBrowser\User Data",
+    ]
+    for ud in chromium:
+        for c in profile_caches:
+            out.append(T("%LocalAppData%\\" + ud + "\\*\\" + c,
+                         mode="contents"))
+        for c in top_caches:
+            out.append(T("%LocalAppData%\\" + ud + "\\" + c,
+                         mode="contents"))
+    for env in ("%LocalAppData%", "%AppData%"):
+        for base in ("Opera Software\\Opera Stable",
+                     "Opera Software\\Opera GX Stable"):
+            for c in profile_caches:
+                out.append(T(env + "\\" + base + "\\" + c, mode="contents"))
+        for c in ("cache2", "startupCache"):
+            out.append(T(env + "\\Mozilla\\Firefox\\Profiles\\*\\" + c,
+                         mode="contents"))
+        out.append(T(env + r"\Mozilla\Firefox\Crash Reports",
+                     mode="contents"))
+    return out
+
+
 # contents 模式的安全护栏：这些目录绝不允许被"清空内容"
 _CRITICAL_CACHE = None
 
@@ -696,7 +906,20 @@ GROUP_ORDER = [GROUP_TEMP, GROUP_CACHE, GROUP_GPU, GROUP_SYSTEM,
 
 
 def build_rules() -> list[CleanRule]:
-    """构建全部清理规则（对照 Data.xml 逐条移植；注释里给出来源项名）。"""
+    """构建全部清理规则（对照官方 Data.xml v10.1.1002.2 逐条移植）。
+
+    官方 CleanCollection4 共 73 项：
+      - 全部通用路径型规则（General/Query/Excluded，含动态 ?GetRegSz 等）
+        已移植，另补充 3 条本机显卡着色器缓存；
+      - 官方自定义程序型（Custom ProcName）中，已实现 DismComponentCleanup
+        → dism_component、NCSRPointOnlineCleanup → sr_points；
+        NCPackageCacheFolderCleanup / NCVSPackageCacheCleanup 以等价的
+        目录型规则落地（官方 Warning 原样保留）；
+      - 未移植（依赖 DISM API / 系统级改动，风险高且本工具不提供）：
+        以前的Dism++组件（%0% 自我目录）、系统自带Appx应用(DismAppxsCleanup)、
+        Installer目录(NCInstallerFolderCleanup)、损坏的Appx、过期Appx应用、
+        CompactOs、硬链接合并、过期驱动(DismDriverCleanup)。
+    """
     rules: list[CleanRule] = []
 
     def add(key, name, desc, group, level, targets, admin=False,
@@ -718,6 +941,7 @@ def build_rules() -> list[CleanRule]:
               r"\Control\Session Manager\Environment,TEMP)"),
             T(r"%Temp%"),
             T(r"%SystemRoot%\Temp"),
+            T(r"%SystemRoot%\SystemTemp"),   # LightC deep_junk: Win10 1809+ 系统临时目录
             T(U + r"\AppData\Local\Temp"),
             T(U + r"\AppData\Local\Packages\*\AC\Temp"),
             T(U + r"\AppData\Local\Packages\*\AC\#!*\Temp"),
@@ -733,7 +957,7 @@ def build_rules() -> list[CleanRule]:
         "WDI、CLR 等），清理后不影响系统运行。",
         GROUP_TEMP, 3, [
             T(r"%SystemRoot%", "*.log", "*.bak", "*log.txt", "SchedLgU.txt",
-              r"Performance\WinSAT\*.log", r"Panther\*.log",
+              r"Performance\WinSAT\*.log",
               file_only=True, mode="entries"),
             T(U + r"\AppData",
               r"Local\Microsoft\Windows\*.log", r"Local\MigWiz\*.log",
@@ -758,6 +982,7 @@ def build_rules() -> list[CleanRule]:
             T(U + r"\AppData\Local\Packages\*\AC",
               r"Microsoft\CLR_*\*\*.log", r"#!*\Microsoft\CLR_*\*\*.log",
               file_only=True, mode="entries"),
+            T(r"%SystemRoot%\Panther"),   # LightC deep_junk LogFiles：升级日志/xml
         ], admin=True)
 
     # Data.xml「WinSxS临时文件」(L3)
@@ -879,6 +1104,7 @@ def build_rules() -> list[CleanRule]:
         "NVIDIA GeForce Experience 更新驱动时下载的安装包。",
         GROUP_TEMP, 1, [
             T(r"%ProgramData%\NVIDIA Corporation\Downloader"),
+            T(r"%ProgramData%\NVIDIA\Downloader"),   # LightC deep_junk InstallerTemp
         ], admin=True)
 
     # Data.xml「小红伞临时文件」(L0)
@@ -1011,6 +1237,13 @@ def build_rules() -> list[CleanRule]:
         ], warning="如果未在 Visual Studio 中开启“允许 NuGet 下载缺少的程序包”，"
                    "应用生成将会失败。")
 
+    # Data.xml「Visual Studio智能跟踪」（by LP）(L1)
+    add("vs_trace_debugging", "Visual Studio 智能跟踪",
+        "Visual Studio 调试程序时留下的智能跟踪缓存（TraceDebugging）。",
+        GROUP_CACHE, 1, [
+            T(r"%ProgramData%\Microsoft Visual Studio\10.0\TraceDebugging"),
+        ], admin=True)
+
     # Data.xml「Intel驱动安装源缓存」（by YukiSakura）(L0)
     add("intel_cache", "Intel 驱动安装源缓存",
         "Intel 驱动安装后留下的安装源缓存。",
@@ -1080,7 +1313,9 @@ def build_rules() -> list[CleanRule]:
             T(r"%LocalAppData%\NVIDIA\DXCache"),
             T(r"%LocalAppData%\NVIDIA\GLCache"),
             T(r"%LocalAppData%\NVIDIA\ComputeCache"),
+            T(r"%LocalAppData%\NVIDIA\DXC"),          # LightC deep_junk is_shader_cache
             T(r"%LocalAppData%\NVIDIA Corporation\NV_Cache"),
+            T(r"%ProgramData%\NVIDIA Corporation\NV_Cache"),  # LightC deep_junk SystemCache
         ])
     add("gpu_amd_shader", "AMD 着色器缓存",
         "AMD 显卡的 DX/GL/Vulkan 着色器缓存（自动重建）。",
@@ -1095,6 +1330,7 @@ def build_rules() -> list[CleanRule]:
         GROUP_GPU, 3, [
             T(r"%LocalAppData%\Intel\ShaderCache"),
             T(r"%LocalAppData%\D3DSCache"),
+            T(r"%SystemRoot%\System32\d3d_cache"),    # LightC deep_junk is_shader_cache
         ])
 
     # ================= 系统相关 =================
@@ -1161,6 +1397,19 @@ def build_rules() -> list[CleanRule]:
         "先删除全部还原点，再创建一个新的还原点（当系统还原已启用时）。",
         GROUP_SYSTEM, 2, [], admin=True, special="sr_points",
         warning="清理后将无法使用之前创建的还原点。")
+
+    # Data.xml「Installer基线缓存」(L0)。官方 Applicable：仅当
+    # `%SystemDrive%\Program Files\Common Files\Apple` 不存在时才生效
+    # （装了 Apple 组件的机器上删 $PatchCache$ 会影响其卸载/修复）。
+    _apple_common = os.path.join(os.environ.get("SystemDrive", "C:") + "\\",
+                                 "Program Files", "Common Files", "Apple")
+    if not os.path.isdir(_apple_common):
+        add("installer_patchcache", "Installer 基线缓存",
+            "使用 Installer 技术的安装程序产生的补丁缓存（$PatchCache$）。",
+            GROUP_SYSTEM, 0, [
+                T(r"%SystemRoot%\Installer\$PatchCache$"),
+            ], admin=True,
+            warning="可能导致卸载 Office、VM 等应用程序需要安装包。")
 
     # ================= 过期文件 =================
     # Data.xml「以前的Windows系统」(L2)
@@ -1273,6 +1522,24 @@ def build_rules() -> list[CleanRule]:
         ])
 
     # ================= 应用程序 =================
+    # Data.xml「Package Cache目录」(L2, 官方 ProcName=NCPackageCacheFolderCleanup)
+    add("package_cache", "Package Cache 目录",
+        "以 WIX 为基础的安装程序（如 Visual Studio）的安装源缓存。",
+        GROUP_APP, 2, [
+            T(r"%ProgramData%\Package Cache"),
+        ], admin=True,
+        warning="清理后基于 WIX 的安装程序可以正常卸载，但升级、修复、"
+                "增添组件需要联网或者备好安装镜像。")
+
+    # Data.xml「新版Visual Studio安装源缓存」(L2, 官方 ProcName=NCVSPackageCacheCleanup)
+    add("vs_package_cache", "新版 Visual Studio 安装源缓存",
+        "Visual Studio 2017 及以后版本的安装源缓存。",
+        GROUP_APP, 2, [
+            T(r"%ProgramData%\Microsoft\VisualStudio\Packages"),
+        ], admin=True,
+        warning="清理后升级、修复、增添组件或卸载 Visual Studio 2017 "
+                "及之后的版本需要联网。")
+
     # Data.xml「Windows Defender保护历史记录」(L2)
     add("defender_history", "Defender 保护历史",
         "Windows Defender 的扫描与查杀历史记录（日志过多会导致保护历史"
@@ -1343,12 +1610,40 @@ def build_rules() -> list[CleanRule]:
             T(r"%Documents%\Corel VideoStudio Pro\*\SmartProxy"),
         ], warning="请确保所有编辑的视频已经保存！")
 
+    # ================= 现代应用缓存（补充规则，非 Data.xml 来源）=================
+    # 官方的 Data.xml 停在 2023 年，且没有覆盖现代浏览器的 per-profile 缓存
+    # 和 Electron / 包管理器的缓存目录；这两条按 Windows 目录惯例单独补充，
+    # 与既有 67 条零重叠（selftest 有跨规则匹配交集检查）。
+    add("browser_cache", "浏览器缓存",
+        "Chrome / Edge / Firefox / Brave / Opera 及常见 Chromium 浏览器"
+        "个人配置下的网页、脚本与 GPU 缓存（不含 Cookie、登录状态与本地存储）。",
+        GROUP_CACHE, 2, _browser_cache_targets())
+
+    add("app_cache", "应用缓存目录",
+        "浏览器以外的软件在用户目录下名为 Cache / Code Cache / GPUCache / "
+        "Service Worker 等的可重建缓存（含 pip / uv / npm / pnpm / Electron / "
+        "视频与游戏客户端缓存）。",
+        GROUP_CACHE, 2, [], special="app_cache")
+
+    # LightC categories.rs / deep_junk.rs 中我们原有 Dism++ 规则没覆盖的系统缓存项
+    add("modern_system_cache", "系统缓存与字体/剪贴板缓存",
+        "Windows 缓存、WebCache、字体缓存、剪贴板历史缓存与下载的安装程序"
+        "残留（删除后由系统/程序自动重建）。",
+        GROUP_CACHE, 2, [
+            T(r"%LocalAppData%\Microsoft\Windows\Caches"),
+            T(r"%LocalAppData%\Microsoft\Windows\WebCache"),
+            T(r"%LocalAppData%\Microsoft\Windows\Clipboard"),
+            T(r"%SystemRoot%\ServiceProfiles\LocalService"
+              r"\AppData\Local\FontCache"),
+            T(r"%LocalAppData%\Downloaded Installations"),
+        ])
+
     return rules
 
 
 # 需要在删除时特殊处理（走系统 API 而非直接删目录）的条目
 _SPECIALS = {"recycle", "dism_component", "wu_records", "wu_download",
-             "do_cache", "win_events", "sr_points"}
+             "do_cache", "win_events", "sr_points", "app_cache"}
 
 # 这些规则的文件可能被 explorer.exe 持有：只有确实删不掉时才重启
 # 资源管理器重试（与 Dism++ 缩略图条目的 ExplorerNotify 行为一致但更保守）
@@ -1526,7 +1821,8 @@ def _resolve_entries(tgt: Target) -> list[str]:
         if skip_root:
             continue
         out.extend(p for p in _iter_matches(root_dir, tgt, dyn)
-                   if not _is_self_meipass(p))
+                   if not _is_self_meipass(p)
+                   and not _is_persistent_app_profile_path(p))
     return out
 
 
@@ -1544,6 +1840,10 @@ def _contents_plan(tgt: Target, cancel=None, notes=None) -> list:
         if _root_blocked(root_dir):
             if notes is not None:
                 notes.append("已跳过关键目录（安全护栏）：" + root_dir)
+            continue
+        if _is_persistent_app_profile_path(root_dir):
+            if notes is not None:
+                notes.append("已跳过持久化应用数据（WebView/MSIX）：" + root_dir)
             continue
         dyn = []
         skip_root = False
@@ -1569,7 +1869,9 @@ def _contents_plan(tgt: Target, cancel=None, notes=None) -> list:
         # 把它连同一堆内置资源一起删掉。子项级排除，不动 root 护栏。
         children = [os.path.join(root_dir, n) for n in names
                     if not _excluded_match(n, tgt.excluded, dyn)
-                    and not _is_self_meipass(os.path.join(root_dir, n))]
+                    and not _is_self_meipass(os.path.join(root_dir, n))
+                    and not _is_persistent_app_profile_path(
+                        os.path.join(root_dir, n))]
         plan.append((root_dir, children))
     return plan
 
@@ -1644,6 +1946,33 @@ def _scan_target(tgt: Target, cancel=None, seen: set | None = None,
 SCAN_BUDGET_FAST = 90.0
 
 
+def _scan_app_cache(rule: CleanRule, cancel=None, note=None,
+                    budget: float | None = SCAN_BUDGET_FAST) -> int:
+    """扫描「应用缓存目录」：遍历 AppData 找出白名单缓存目录并统计体积。"""
+    deadline = (time.monotonic() + budget) if budget is not None else None
+    dirs = _app_cache_discover(cancel=cancel)
+    total = 0
+    truncated = False
+    for d in dirs:
+        if cancel and cancel():
+            break
+        if deadline and time.monotonic() > deadline:
+            truncated = True
+            break
+        if note is not None:
+            try:
+                note(d)
+            except Exception:
+                pass
+        total += measure(d, cancel=cancel, deadline=deadline)
+    rule.size = total
+    rule.file_count = len(dirs)
+    rule.available = bool(dirs)
+    rule.partial = truncated
+    rule.scanned = True
+    return total
+
+
 def scan_rule(rule: CleanRule, cancel: Callable[[], bool] | None = None,
               note: Callable[[str], None] | None = None,
               budget: float | None = SCAN_BUDGET_FAST) -> int:
@@ -1655,13 +1984,15 @@ def scan_rule(rule: CleanRule, cancel: Callable[[], bool] | None = None,
     if cancel and cancel():
         return 0
     if rule.special == "recycle":
-        total = _recycle_bin_size()
+        total, entries = _recycle_bin_size_count()
         rule.size = total
         rule.available = total > 0
-        rule.file_count = 0
+        rule.file_count = entries
         rule.partial = False
         rule.scanned = True
         return total
+    if rule.special == "app_cache":
+        return _scan_app_cache(rule, cancel=cancel, note=note, budget=budget)
     if rule.special == "dism_component":
         total = _dism_component_scan(cancel=cancel)
         rule.size = total
@@ -2010,39 +2341,201 @@ def _run_ps(command: str, timeout=120):
         return None
 
 
-def _recycle_bin_size() -> int:
-    """所有固定磁盘回收站的体积。"""
+def _current_user_sid() -> str:
+    """当前登录用户的 SID 字符串（如 S-1-5-21-...）；失败返回空串。"""
+    if not IS_WIN:
+        return ""
+    try:
+        advapi32 = ctypes.windll.advapi32
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        advapi32.OpenProcessToken.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p)]
+        advapi32.OpenProcessToken.restype = ctypes.c_int
+        advapi32.GetTokenInformation.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong)]
+        advapi32.GetTokenInformation.restype = ctypes.c_int
+        advapi32.ConvertSidToStringSidW.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        advapi32.ConvertSidToStringSidW.restype = ctypes.c_int
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        token = ctypes.c_void_p()
+        if not advapi32.OpenProcessToken(k32.GetCurrentProcess(), 0x0008,
+                                         ctypes.byref(token)):
+            return ""
+        try:
+            need = ctypes.c_ulong(0)
+            advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(need))
+            if not need.value:
+                return ""
+            buf = ctypes.create_string_buffer(need.value)
+            if not advapi32.GetTokenInformation(token, 1, buf, need.value,
+                                                ctypes.byref(need)):
+                return ""
+            # TOKEN_USER 的第一个字段就是 PSID 指针
+            psid = ctypes.c_void_p.from_buffer(buf).value
+            str_sid = ctypes.c_void_p()
+            if not advapi32.ConvertSidToStringSidW(psid,
+                                                   ctypes.byref(str_sid)):
+                return ""
+            try:
+                return ctypes.wstring_at(str_sid.value) or ""
+            finally:
+                k32.LocalFree(str_sid)
+        finally:
+            k32.CloseHandle(token)
+    except Exception:
+        return ""
+
+
+def _parse_recycle_metadata_bytes(data: bytes):
+    """解析回收站 $I 元数据（Vista+ v2）。
+
+    布局：8 字节版本(=2) + 8 字节原始大小 + 8 字节 FILETIME + 4 字节
+    UTF-16 路径长度 + UTF-16 原始路径。返回 (逻辑大小, 原路径, 删除时间戳)，
+    无效数据返回 None。
+    """
+    if not data or len(data) < 28:
+        return None
+    version = int.from_bytes(data[0:8], "little")
+    if version != 2:
+        return None
+    size = int.from_bytes(data[8:16], "little")
+    filetime = int.from_bytes(data[16:24], "little")
+    path_len = int.from_bytes(data[24:28], "little")
+    end = 28 + path_len * 2
+    if path_len == 0 or end > len(data):
+        return None
+    raw = data[28:end]
+    try:
+        orig = raw.decode("utf-16-le", "replace").split("\x00", 1)[0]
+    except Exception:
+        orig = ""
+    if not orig.strip():
+        return None
+    try:
+        deleted_at = max(0, filetime // 10_000_000 - 11644473600)
+    except Exception:
+        deleted_at = 0
+    return int(size), orig, int(deleted_at)
+
+
+def _recycle_bin_visible_entries():
+    """当前用户回收站里**资源管理器可见**的条目：[(数据路径, 逻辑字节)]。
+
+    与 Explorer 同口径：只看当前用户 SID 目录；必须有配对的 $R 数据
+    （孤儿 $I 不显示、不计体积）；体积取 $I 记录的原始大小，取不到才实测。
+    拿不到当前用户 SID 时返回 None（调用方回退到旧的整体 measure 口径）。
+    """
+    sid = _current_user_sid()
+    if not sid:
+        return None
+    out = []
+    for root in fixed_drives():
+        sid_dir = os.path.join(root, "$Recycle.Bin", sid)
+        if not os.path.isdir(sid_dir):
+            continue
+        try:
+            names = os.listdir(_long_path(sid_dir))
+        except OSError:
+            continue
+        r_files = {}
+        i_files = []
+        for name in names:
+            up = name.upper()
+            if not name or len(name) <= 2:
+                continue
+            if up.startswith("$R"):
+                r_files[name[2:].lower()] = name
+            elif up.startswith("$I"):
+                i_files.append(name)
+        for iname in i_files:
+            rname = r_files.get(iname[2:].lower())
+            if not rname:
+                continue
+            rpath = os.path.join(sid_dir, rname)
+            size = None
+            try:
+                with open(_long_path(os.path.join(sid_dir, iname)), "rb") as fp:
+                    meta = _parse_recycle_metadata_bytes(fp.read())
+                if meta is not None:
+                    size = meta[0]
+            except OSError:
+                size = None
+            if size is None:
+                size = measure(rpath)
+            out.append((rpath, int(size)))
+    return out
+
+
+def _recycle_bin_size_count() -> tuple[int, int]:
+    """回收站可见条目的 (逻辑体积合计, 条目数)。"""
+    entries = _recycle_bin_visible_entries()
+    if entries is not None:
+        return sum(sz for _p, sz in entries), len(entries)
+    # 拿不到 SID：回退旧口径（整棵 $Recycle.Bin 实测，条目数无法区分）
     total = 0
     for root in fixed_drives():
         rb = os.path.join(root, "$Recycle.Bin")
         if os.path.isdir(rb):
             total += measure(rb)
-    return total
+    return total, 1 if total > 0 else 0
+
+
+def _recycle_bin_size() -> int:
+    """所有固定磁盘回收站中当前用户可见条目的体积合计。"""
+    return _recycle_bin_size_count()[0]
 
 
 def _clear_recycle_bin() -> tuple[int, int, int, int]:
     """清空所有磁盘回收站。返回 (成功数, 失败数, 被删体积, 占用跳过数)。"""
-    before = _recycle_bin_size()
-    _run_ps("Clear-RecycleBin -Force -ErrorAction SilentlyContinue", timeout=120)
-    ok = fail = skipped = moved = 0
-    for root in fixed_drives():
-        rb = os.path.join(root, "$Recycle.Bin")
-        if os.path.isdir(rb):
+    before_entries = _recycle_bin_visible_entries()
+    before, before_n = (0, 0)
+    if before_entries is not None:
+        before = sum(sz for _p, sz in before_entries)
+        before_n = len(before_entries)
+    else:
+        before = _recycle_bin_size()
+    emptied = False
+    if IS_WIN:
+        try:
+            # SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND
+            hr = ctypes.windll.shell32.SHEmptyRecycleBinW(
+                None, None, 0x1 | 0x2 | 0x4)
+            # LightC：S_OK(0) 或 E_INVALIDARG(-2147024809，回收站原本为空)
+            emptied = hr in (0, -2147024809)
+        except Exception:
+            emptied = False
+    if not emptied:
+        # 回退：PowerShell 先清，再逐 SID 目录手工删
+        _run_ps("Clear-RecycleBin -Force -ErrorAction SilentlyContinue",
+                timeout=120)
+        for root in fixed_drives():
+            rb = os.path.join(root, "$Recycle.Bin")
+            if not os.path.isdir(rb):
+                continue
             try:
                 names = os.listdir(rb)
             except OSError:
                 continue
             for name in names:
-                sid = os.path.join(rb, name)
-                if os.path.isdir(sid):
-                    o, s, f, v = _empty_dir_stats(sid)
-                    ok += o
-                    skipped += s
-                    fail += f
-                    moved += v
+                sid_dir = os.path.join(rb, name)
+                if not os.path.isdir(sid_dir):
+                    continue
+                if _is_self_meipass(sid_dir) or _root_blocked(sid_dir):
+                    continue
+                _empty_dir_stats(sid_dir)
+    after_entries = _recycle_bin_visible_entries()
+    if before_entries is not None and after_entries is not None:
+        after = sum(sz for _p, sz in after_entries)
+        return (max(0, before_n - len(after_entries)), len(after_entries),
+                max(0, before - after), 0)
     after = _recycle_bin_size()
-    volume = moved if moved > 0 else max(0, before - after)
-    return ok, fail, volume, skipped
+    if before > after:
+        return 1, 0, before - after, 0
+    return 0, (1 if before > 0 else 0), 0, 0
 
 
 def _dism_output_text(raw: bytes) -> str:
@@ -2424,6 +2917,32 @@ def _clean_wu_download(res: CleanResult, cancel=None, progress=None):
     _clean_wu_dir(res, "Download", cancel=cancel, progress=progress)
 
 
+def _clean_app_cache(res: CleanResult, cancel=None, progress=None):
+    """「应用缓存目录」：重新发现白名单缓存目录，逐个清空内容（保留目录）。"""
+    dirs = _app_cache_discover(cancel=cancel)
+    ok = fail = skipped = volume = 0
+    for d in dirs:
+        if cancel and cancel():
+            break
+        if _is_self_meipass(d) or _root_blocked(d):
+            continue
+        if progress:
+            progress("清理 " + d)
+        o, s, f, v = _empty_dir_stats(d, cancel=cancel)
+        ok += o
+        skipped += s
+        fail += f
+        volume += v
+    res.removed_count = ok
+    res.removed_bytes = volume
+    res.failed = fail
+    res.skipped += skipped
+    if dirs:
+        res.messages.append("已清理缓存目录 %d 个" % len(dirs))
+    if progress:
+        progress("应用缓存清理完成")
+
+
 def _clean_do_cache(res: CleanResult, cancel=None, progress=None):
     """「传递优化缓存」：优先系统 API，失败回退直接删目录。"""
     if progress:
@@ -2576,6 +3095,7 @@ def _clean_sr_points(res: CleanResult, cancel=None, progress=None):
 
 _SPECIAL_CLEAN = {
     "recycle": None,           # 走专门分支（体积统计口径不同）
+    "app_cache": _clean_app_cache,
     "dism_component": _dism_component_clean,
     "wu_records": _clean_wu_records,
     "wu_download": _clean_wu_download,

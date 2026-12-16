@@ -695,6 +695,144 @@ def run(out_path):
     except Exception as exc:
         check("★ 清理器自我保护", False, f"异常: {exc!r}")
 
+    # ---------- J. 回收站 $I 元数据 + 浏览器/应用缓存规则（2026-12-16） ----------
+    try:
+        # $I v2 元数据：版本 / 原始大小 / FILETIME / 路径长度 / UTF-16 路径
+        orig = r"D:\测试\说明 文档.docx"
+        raw = ((2).to_bytes(8, "little")
+               + (1234567).to_bytes(8, "little")
+               + (132_000_000_000_000_000).to_bytes(8, "little")
+               + len(orig).to_bytes(4, "little")
+               + orig.encode("utf-16-le"))
+        meta = cl._parse_recycle_metadata_bytes(raw)
+        check("★ 回收站 $I 元数据解析（v2）",
+              meta is not None and meta[0] == 1234567 and meta[1] == orig,
+              str(meta))
+        check("回收站 $I 无效数据返回 None",
+              cl._parse_recycle_metadata_bytes(b"\x01" * 40) is None
+              and cl._parse_recycle_metadata_bytes(raw[:20]) is None
+              and cl._parse_recycle_metadata_bytes(
+                  (2).to_bytes(8, "little") + b"\x00" * 8
+                  + (0).to_bytes(8, "little")
+                  + (3).to_bytes(4, "little")) is None)
+        # 白名单语义：只认明确缓存目录名，不碰持久化数据目录名
+        check("应用缓存白名单命中常见缓存目录名",
+              cl._app_cache_is_candidate("cache", r"c:\users\u\appdata\local\foo\cache")
+              and cl._app_cache_is_candidate("code cache", r"c:\users\u\appdata\local\foo\code cache")
+              and cl._app_cache_is_candidate(
+                  "htmlcache", r"c:\users\u\appdata\local\steam\htmlcache"))
+        check("★ 应用缓存白名单不命中持久化数据目录名",
+              not any(cl._app_cache_is_candidate(
+                  x, "c:\\users\\u\\appdata\\local\\foo\\" + x)
+                      for x in ("indexeddb", "local storage", "session storage",
+                                "databases", "file system", "cookies",
+                                "node_modules")))
+        _leaks = [p for p in cl._app_cache_discover()
+                  if any(m in p.lower() for m in (
+                      r"\appdata\local\packages", r"\ebwebview\default",
+                      r"\appdata\local\temp", r"\appdata\local\microsoft\windows",
+                      r"\google\chrome", r"\microsoft\edge", r"\mozilla\firefox",
+                      r"\appdata\local\d3dscache", r"\intel\shadercache",
+                      r"\appdata\local\crashdumps"))]
+        check("★ 应用缓存不碰 Packages / EBWebView / Temp / 浏览器目录",
+              not _leaks, str(_leaks[:3]))
+        check("新缓存规则在规则表里且默认可安全勾选",
+              {r.key for r in rules} >= {"browser_cache", "app_cache",
+                                         "modern_system_cache"}
+              and all((not r.risky) and not r.warning and r.level >= 2
+                      for r in rules if r.key in ("browser_cache", "app_cache",
+                                                  "modern_system_cache")))
+        # LightC 持久化 Profile 保护（WebView2 / MSIX）：保存登录态/本地存储的
+        # 目录必须在 scan/clean 共用的 plan 里被拦住，普通 Cache 不受影响。
+        check("★ LightC 持久化 Profile 判定（EBWebView/IndexedDB）",
+              cl._is_persistent_app_profile_path(
+                  r"C://Users//PC//AppData//Local//Packages//Claude_x//LocalCache"
+                  r"\Local\app.formatif.desktop\EBWebView\Default\IndexedDB"
+                  r"\index.leveldb\LOG")
+              and cl._is_persistent_app_profile_path(
+                  r"C://Users//PC//AppData//Local//Foo//EBWebView//Default"
+                  r"\Local Storage\leveldb\000003.log")
+              and not cl._is_persistent_app_profile_path(
+                  r"C://Users//PC//AppData//Local//Google//Chrome//User Data"
+                  r"\Default\Code Cache\js\cache"))
+        _pbox = tempfile.mkdtemp(prefix="yuhub_persist_")
+        try:
+            _pdir = os.path.join(_pbox, "AppData", "Local", "Packages", "Fake",
+                                 "LocalCache", "EBWebView", "Default", "IndexedDB")
+            os.makedirs(_pdir)
+            with open(os.path.join(_pdir, "state.bin"), "wb") as _fp:
+                _fp.write(b"login-state")
+            _notes = []
+            _plan = cl._contents_plan(cl.T(_pdir), notes=_notes)
+            check("★ contents 模式跳过持久化 Profile 根目录",
+                  _plan == [] and os.path.isfile(os.path.join(_pdir, "state.bin"))
+                  and any("持久化" in x for x in _notes), str(_notes))
+            _ok = cl._resolve_entries(cl.T(os.path.dirname(_pdir), "*",
+                                           mode="entries"))
+            check("★ entries 模式拒绝持久化 Profile 子项",
+                  not any(cl._is_persistent_app_profile_path(p) for p in _ok),
+                  str(_ok))
+        finally:
+            shutil.rmtree(_pbox, ignore_errors=True)
+
+        # 沙箱：浏览器 target 按 * 展开 profile，且不碰 Cookie / Local Storage
+        box = tempfile.mkdtemp(prefix="yuhub_cl2_")
+        try:
+            ud = os.path.join(box, "Google", "Chrome", "User Data")
+            for rel in (r"Default\Cache", r"Profile 1\Code Cache",
+                        r"Default\Local Storage", r"Default\Cookies"):
+                os.makedirs(os.path.join(ud, rel))
+            saved_ld = os.environ.get("LOCALAPPDATA")
+            os.environ["LOCALAPPDATA"] = box
+            try:
+                hit = set()
+                for t in cl._browser_cache_targets():
+                    if "Google\\Chrome\\User Data" not in t.root:
+                        continue
+                    for root in cl._expand_root(t.root):
+                        hit.add(os.path.relpath(root, box).lower())
+                want = {r"google\chrome\user data\default\cache",
+                        r"google\chrome\user data\profile 1\code cache"}
+                check("★ 浏览器缓存按 profile 展开 Cache / Code Cache",
+                      want <= hit, str(sorted(hit)))
+                check("★ 浏览器缓存不包含 Cookie / Local Storage",
+                      not any("cookies" in x or "local storage" in x
+                              for x in hit), str(sorted(hit)))
+            finally:
+                if saved_ld is None:
+                    os.environ.pop("LOCALAPPDATA", None)
+                else:
+                    os.environ["LOCALAPPDATA"] = saved_ld
+        finally:
+            shutil.rmtree(box, ignore_errors=True)
+
+        # 沙箱：应用缓存清理只删内容、保留目录，字节数按真实释放统计
+        box2 = tempfile.mkdtemp(prefix="yuhub_ac_")
+        try:
+            cd = os.path.join(box2, "FakeApp", "Cache")
+            os.makedirs(os.path.join(cd, "sub"))
+            with open(os.path.join(cd, "a.bin"), "wb") as fp:
+                fp.write(b"A" * 1000)
+            with open(os.path.join(cd, "sub", "b.bin"), "wb") as fp:
+                fp.write(b"B" * 2000)
+            saved = cl._app_cache_discover
+            cl._app_cache_discover = lambda cancel=None: [cd]
+            try:
+                res = cl.CleanResult(key="app_cache", name="应用缓存目录")
+                cl._clean_app_cache(res)
+            finally:
+                cl._app_cache_discover = saved
+            check("★ 应用缓存清理：内容删除但缓存目录保留",
+                  os.path.isdir(cd) and os.listdir(cd) == [],
+                  str(os.listdir(cd)) if os.path.isdir(cd) else "gone")
+            check("★ 应用缓存清理字节数按实际释放统计",
+                  res.removed_bytes == 3000 and res.failed == 0,
+                  f"bytes={res.removed_bytes} fail={res.failed}")
+        finally:
+            shutil.rmtree(box2, ignore_errors=True)
+    except Exception as exc:
+        check("★ 回收站/缓存新规则", False, f"异常: {exc!r}")
+
     result = {
         "ok": all(c["ok"] for c in checks),
         "total": len(checks),

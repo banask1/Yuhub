@@ -9,7 +9,7 @@
     <RootNamespace>YuhubAccel</RootNamespace>
 
     <!-- Native AOT：单文件、无需 .NET 运行时。
-         实测（v1.0.7 探针，同样带 YARP + HTTPS + 动态证书）：16.24 MB -->
+         v2 GitHub 直连 hosts 引擎已移除 ASP.NET Core/Kestrel/YARP 依赖，体积会明显下降。 -->
     <PublishAot>true</PublishAot>
     <InvariantGlobalization>true</InvariantGlobalization>
     <StripSymbols>true</StripSymbols>
@@ -17,9 +17,10 @@
     <TrimmerSingleWarn>false</TrimmerSingleWarn>
   </PropertyGroup>
 
-  <!-- 加速内核用 Kestrel / ASP.NET Core 中间件做本地 443 反向代理 -->
+  <!-- legacy-proxy/ 是已停用的本地 MITM 代理（Steam/Discord 多平台旧实现），
+       仅留作 B 方案参考，不参与 AOT 编译。 -->
   <ItemGroup>
-    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Compile Remove="legacy-proxy/**/*.cs" />
   </ItemGroup>
 
 </Project>

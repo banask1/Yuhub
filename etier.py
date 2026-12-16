@@ -141,15 +141,11 @@ PUBLIC_SERVERS = (
 NODE_CHOICES = (
     ("auto", "自动（尝试全部节点）", ""),
     ("weiai", "唯爱厦门", "tcp://easytier.weiai.org.cn:11010"),
-    ("cn_ip", "国内中继（IP 直连）", "tcp://47.108.52.1:11012"),
     ("cn_bak", "国内备线", "tcp://183.230.36.171:11010"),
     ("haibo_cn", "海波中国大陆", "tcp://225284.xyz:11010"),
     ("hz", "杭州中继", "tcp://ros.scpsl.com.cn:11010"),
     ("txy", "腾讯云中继", "tcp://47.92.208.217:11010"),
     ("zjk", "张家口阿里云", "tcp://boi.de5.net:11010"),
-    ("sh_wss", "上海中继（WSS）", "wss://sh.vomiku.com:7912"),
-    ("hk", "香港中继", "tcp://et-hk.clickor.click:11010"),
-    ("hk_ws", "香港中继（WS）", "ws://et-hk.clickor.click:11011"),
     ("haibo_us", "海波美国", "tcp://us01.225284.xyz:11010"),
 )
 
@@ -213,7 +209,8 @@ def log_dir():
     return os.path.join(install_dir(), "logs")
 
 
-def core_args(name, secret, hostname="", ipv4="", servers=(), rpc_port=RPC_PORT):
+def core_args(name, secret, hostname="", ipv4="", servers=(), rpc_port=RPC_PORT,
+              listen_port=LISTEN_PORT):
     """组装 easytier-core 的启动参数。
 
     抽成独立函数是为了**可测试**：想验证"不许再出现 --no-listener""必须带
@@ -229,9 +226,11 @@ def core_args(name, secret, hostname="", ipv4="", servers=(), rpc_port=RPC_PORT)
         # 所以这里**显式**指定一个我们探过的空闲口（见 RPC_PORT / pick_rpc_port）。
         # 绑 127.0.0.1：RPC 只对本机开放，局域网里的别人连不上。
         "--rpc-portal", "127.0.0.1:%d" % int(rpc_port),
-        # 固定端口监听（见 LISTEN_PORT 的注释：这是 P2P 直连的前提）
-        "-l", "udp://0.0.0.0:%d" % LISTEN_PORT,
-        "-l", "tcp://0.0.0.0:%d" % LISTEN_PORT,
+        # 固定端口监听（见 LISTEN_PORT 的注释：这是 P2P 直连的前提）。
+        # listen_port 由 pick_listen_port() 探得：默认仍是 11010；只有当它
+        # 已被别的程序占住（os error 10048 会让 core 直接退出）才顺延。
+        "-l", "udp://0.0.0.0:%d" % int(listen_port),
+        "-l", "tcp://0.0.0.0:%d" % int(listen_port),
         # EasyTier 默认单线程运行（官方 help：default is single-threaded），
         # 单核吞吐就是整条隧道（分屏 + 云盘 + 游戏流量）的天花板。
         # count 必须 > 2。两种写法都带上：官方 help 里是 `--multi-thread`
@@ -448,6 +447,34 @@ def pick_rpc_port(preferred=RPC_PORT, tries=8):
             finally:
                 s.close()
         except OSError:
+            return port
+    return int(preferred)
+
+
+def _listen_port_free(port):
+    """TCP + UDP 同时能独占绑定才算空闲（core 两个都要监听）。"""
+    for typ in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        s = socket.socket(socket.AF_INET, typ)
+        try:
+            s.bind(("0.0.0.0", int(port)))
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
+
+
+def pick_listen_port(preferred=LISTEN_PORT, tries=20):
+    """挑一个 TCP+UDP 都空闲的监听口。
+
+    ⚠️ 2026-12-16 实锤：虚拟房间的 ShareServer 曾把 TCP 11010 占住，
+    easytier-core 绑 tcp://0.0.0.0:11010 报 os error 10048 直接退出，
+    异地联机"先开共享就连不上"。共享侧已改回 45890；这里再加一道兜底：
+    万一 11010 被任何其它程序占着，就顺延到下一个空闲口，房间照样能进。
+    """
+    for i in range(max(1, int(tries))):
+        port = int(preferred) + i
+        if port <= 65535 and _listen_port_free(port):
             return port
     return int(preferred)
 
@@ -819,6 +846,20 @@ def launch_elevated(payload_b64):
     # ShellExecuteW 的 lpParameters 是单个命令行字符串；用 base64（仅含
     # [A-Za-z0-9+/=]）传参，**完全无需关心 Windows 命令行解析规则**。
     params = "--watchdog " + payload_b64
+    # 主进程已经是管理员（exe 清单 requireAdministrator）→ 直接起，不再弹 UAC。
+    # 只有这样才不会出现"点进入房间又弹一次 Yuhub 的 UAC/窗口"。
+    try:
+        _admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:                                  # noqa: BLE001
+        _admin = False
+    if _admin:
+        try:
+            import subprocess
+            subprocess.Popen([exe, "--watchdog", payload_b64],
+                             creationflags=0x08000000)  # CREATE_NO_WINDOW
+            return True, "已启动（已管理员，无 UAC）"
+        except Exception as exc:                       # noqa: BLE001
+            return False, "启动失败：%s" % exc
     try:
         rc = ctypes.windll.shell32.ShellExecuteW(
             None, "runas", exe, params, None, 0,
@@ -2372,10 +2413,16 @@ class EasyTier:
         #: 本次房间的管理 RPC portal 端口（启动时探得的空闲口）。
         #: CorePeerFeed 要用同一个口去连 CLI——两边必须一致。
         self._rpc_port = RPC_PORT
+        #: 本次房间 core 实际监听的端口（默认 LISTEN_PORT；被占则顺延）。
+        self._listen_port = LISTEN_PORT
 
     def rpc_port(self):
         """本次房间的管理 portal 端口（成员表数据源用）。"""
         return int(self._rpc_port)
+
+    def listen_port(self):
+        """本次房间 core 实际监听的端口（诊断用）。"""
+        return int(self._listen_port)
 
     def _cleanup_residual(self):
         """清理上次会话残留的 easytier-core 进程。返回是否已清理干净。
@@ -2475,8 +2522,15 @@ class EasyTier:
             # 官方默认的 15888，而 core 的 portal 绑定失败 = core 直接退出
             # （v2.6.4 core.rs 里那行的 `?`），所以必须显式挑一个空闲口。
             self._rpc_port = pick_rpc_port()
+            # 监听口：默认 11010；被占用（例如其它程序/旧版共享服务器占着）
+            # 就顺延，否则 easytier-core 会在 bind 报 10048 后直接退出。
+            self._listen_port = pick_listen_port()
+            if self._listen_port != LISTEN_PORT:
+                self._on_log("监听端口 %d 已被占用，改用 %d（不影响联机）"
+                             % (LISTEN_PORT, self._listen_port))
             args = core_args(name, secret, hostname=hostname, ipv4=ipv4,
-                             servers=servers, rpc_port=self._rpc_port)
+                             servers=servers, rpc_port=self._rpc_port,
+                             listen_port=self._listen_port)
             payload = build_watchdog_payload(
                 core_path(), args, _STOP_FILE, install_dir(),
                 parent_pid=os.getpid(),
@@ -2486,10 +2540,32 @@ class EasyTier:
                 # 误判父进程已死 → 刚起来就自我收尾，表现为"一直正在启动"。
                 parent_name=_parent_process_name(),
             )
-            ok, msg = launch_elevated(payload)
-            if not ok:
-                self._on_log(f"EasyTier 启动失败：{msg}")
-                return False, msg
+            # 已是管理员：直接起 core（少一层 watchdog，避免子 exe 被安全软件拦）
+            try:
+                _adm = bool(ctypes.windll.shell32.IsUserAnAdmin())
+            except Exception:                          # noqa: BLE001
+                _adm = False
+            self._direct_proc = None
+            if _adm:
+                import subprocess
+                try:
+                    _out = open(os.path.join(install_dir(), "core.log"), "ab")
+                except Exception:                      # noqa: BLE001
+                    _out = subprocess.DEVNULL
+                try:
+                    self._direct_proc = subprocess.Popen(
+                        [core_path()] + list(args), cwd=install_dir(),
+                        creationflags=0x08000000,
+                        stdout=_out, stderr=subprocess.STDOUT)
+                    self._on_log("已以管理员身份直接启动 easytier-core")
+                except Exception as exc:               # noqa: BLE001
+                    self._on_log(f"easytier-core 直接启动失败：{exc}")
+                    return False, "easytier-core 启动失败：%s" % exc
+            else:
+                ok, msg = launch_elevated(payload)
+                if not ok:
+                    self._on_log(f"EasyTier 启动失败：{msg}")
+                    return False, msg
             self._started_at = time.monotonic()
             # 轮询等虚拟网卡就绪（首次要装 wintun 适配器，可能十几秒）。
             #
@@ -2514,7 +2590,7 @@ class EasyTier:
                 if ip:
                     self._on_log(f"跨网网卡就绪，虚拟 IP {ip}")
                     return True, ip
-                time.sleep(0.8)
+                time.sleep(0.25)          # 250ms 轮询：网卡一就绪立刻返回
             # 超时：区分"根本没起来"和"起来了但网卡没就绪"，提示要对得上
             if not saw_core:
                 return False, ("%d 秒内未等到 EasyTier 启动。请确认已在 UAC 弹窗里"
@@ -2562,6 +2638,16 @@ class EasyTier:
         with self._lock:
             if not core_running():
                 return True, "没有在运行的跨网房间"
+            if self._direct_proc is not None:
+                # 管理员直起的 core：直接结束它（没有 watchdog 帮收尾）
+                try:
+                    self._direct_proc.terminate()
+                    self._direct_proc.wait(timeout=5)
+                except Exception:                      # noqa: BLE001
+                    force_kill_core()
+                self._direct_proc = None
+                self._base_fingerprint = None
+                return True, "已停止"
             self.request_stop()
             # 等看门狗干活
             deadline = time.monotonic() + 8.0

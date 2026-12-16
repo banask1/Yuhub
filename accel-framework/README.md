@@ -1,75 +1,46 @@
-# Yuhub 加速框架（`YuhubAccel`）
+# YuhubAccel · GitHub 直连 hosts 加速引擎（v2）
 
-这是 **Yuhub 本体之外的、按需下载的加速内核**。本体（`Yuhub.exe`，约 42MB）不再
-自带任何加速能力；用户要加速时，由本体下载这个框架，装好之后加速才存在。
+由旧版「本地 443 MITM 反向代理」推翻重做而来。当前只做 A 方案：**GitHub 直连 hosts 加速**；
+不再需要安装本机 CA、不监听 443、不过代理流量，浏览器直接连通过复验的 GitHub 边缘 IP。
 
-- 技术栈：**.NET 8 + Native AOT**
-- 产物：**单文件、不需要 .NET 运行时**
-- 参考体积：本页这个"只有证书体系"的早期版本 **2.56 MB**；加上反向代理
-  （YARP）与 HTTPS 之后约 **16 MB**（已在 v1.0.7 的探针里实测：16.24 MB）
+流程参考 [FastGithub](https://github.com/Yoolk233/FastGithub)（MIT License，Copyright (c) Yoolk233）：
 
-## 为什么是独立框架，而不是做进本体
-
-要让"加速"能改写 HTTPS 内容（注入脚本、在 HTTP 层改写与转发），就必须在本机
-自建一个根 CA —— 这是 **TLS 中间人**，等于把全机 HTTPS 的信任交出去。这个代价
-不该强加给每一个只想清理 C 盘的用户。所以：
-
-```
-不装框架 → 本体就是纯工具箱，零信任代价
-装了框架 → 加速能力存在，且可以随时 uninstall-ca 撤回信任
-```
-
-## 🔴 三条不可动摇的红线
-
-1. **CA 私钥只在本机生成、只留在本机** —— 绝不从服务器下载、绝不上传。
-   私钥外流 = 拿到它的人能给任意网站签证书、解密所有信任该 CA 的流量。
-   （反面教材：网上有第三方仓库把别人的 `steamcommunityCA.key` 公开挂出来。）
-2. **全程不联网**：生成 / 签发 / 安装 / 卸载。
-3. **只存证书，不落盘任何流量内容。**
-
-## 命令
-
-```bash
-# 本机生成 CA（已存在则复用）。无需管理员。
-YuhubAccel gen-ca
-
-# 查指纹 / 有效期 / 是否已被系统信任。无需管理员。
-YuhubAccel status
-
-# 装进「受信任的根证书颁发机构」/ 移除。需要管理员。
-YuhubAccel install-ca
-YuhubAccel uninstall-ca
-
-# 现场签发一张叶证书（验证用，不进信任库）。
-YuhubAccel issue store.steampowered.com
-```
+1. 候选 IP = 内置 GitHub IP 池 + 阿里 DNS / 腾讯 DoH 解析结果（不使用被污染的系统 DNS）；
+2. TCP 443 并发初筛（1.2 秒超时），按延迟取前 6 个；
+3. TLS 握手 + HTTP GET 复验：`github.com` 用 `/login` 且要求页面内容含 github/octocat，
+   其余路径 `/`；网页型域名（github.com / api.github.com / gist.github.com / github.io）
+   必须 2xx~3xx（GOOD），资源类域名放行 403/404（WEAK）；
+4. 只把通过复验的 IP 写入 hosts 标记块（`# >>> YuhubAccel v1 >>>` … `# <<< YuhubAccel <<<`），
+   写入后刷新系统 DNS 缓存并立即复验 5 个核心域名；
+5. 常驻 `serve`：每 45 秒巡检核心域名，失效节点自动重新测速并重写 hosts；
+   每 5 秒检查 hosts 加速块是否被其它程序改写/删除，掉了按当前映射补回；
+6. hosts 首次修改前备份为 `hosts.yuhubaccel.bak`；与其它软件（如 Steam++）冲突的同域名行
+   临时加 `#YHA# ` 注释，停止/还原时原样放开。
 
 ## 文件落点
 
 ```
-%LOCALAPPDATA%\Yuhub\accel\ca\
-    YuhubAccelCA.pfx   根证书 + 私钥（无口令，靠用户目录隔离）
-    YuhubAccelCA.cer   根证书 DER（交给 certutil 装信任）
+%LOCALAPPDATA%\Yuhub\accel\
+    status.json   给 Yuhub 界面轮询的实时状态（state/message/domains[host,ip,ms,state]）
+    nodes.txt     最近一次写入的 host→ip 缓存
+    serve.log     引擎日志
+    hosts_dirty   写 hosts 成功后的脏标记；正常 hosts-clean 后删除
 ```
 
-> ⚠️ 私钥明文存放是**刻意**的：加速器是后台常驻服务，不可能每次启动让用户输口令；
-> SteamTools / Steamcommunity_302 同样明文落盘。要升级成口令保护，
-> 改动点只有 `Ca.Load()` 与 `Ca.Ensure()` 两处。
+## 命令
 
-## 构建
-
-```bash
-# 需要：.NET SDK 8+ ，以及 VS Build Tools 的 MSVC 链接器（Native AOT 硬要求）
-dotnet publish -c Release -r win-x64 -o out
+```
+YuhubAccel.exe serve [--no-hosts] [--once]
+YuhubAccel.exe apply [--no-hosts]
+YuhubAccel.exe probe
+YuhubAccel.exe hosts-clean
+YuhubAccel.exe status
+YuhubAccel.exe selftest
 ```
 
-`--norestart` 这类参数**必须**与 `--quiet`/`--passive` 同用；VS Build Tools 安装时的
-组件选择与 AOT 前置，见项目记忆里的详细记录。
+## 注意
 
-## 当前进度
-
-- [x] 证书体系：CA 生成 / 载入 / 按域名签发叶证书 / 信任查询 / 安装 / 卸载
-- [ ] 反向代理内核（YARP）：按 SNI 动态签发 + 故障转移 + 健康检查
-- [ ] 加速规则集（域名清单）加载
-- [ ] 连通性测试
-- [ ] 与 Yuhub 本体的拉起 / 停止 / 状态回传
+- 写系统 `hosts` 需要管理员权限；Yuhub.exe 以管理员启动，由它拉起引擎。
+- 旧的多平台本地代理实现（Steam/Discord 等 + CA/域前置）已停用并归档在 `legacy-proxy/`，
+  不参与编译；B 方案可在此基础上做「直连 hosts 优先 + 仅 SNI 阻断域名走域前置代理」。
+- 参考项目 FastGithub 为 MIT 许可；本目录实现为非商用内部重写，保留来源说明。

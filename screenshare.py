@@ -413,8 +413,7 @@ def list_windows(skip_pid=None):
     def _cb(hwnd, _lp):
         if not user32.IsWindowVisible(hwnd):
             return True
-        if user32.IsIconic(hwnd):
-            return True
+        # 不再因为"最小化(IsIconic)"就过滤：直播软件也能选后台/最小化进程的画面
         n = user32.GetWindowTextLengthW(hwnd)
         if n <= 0:
             return True
@@ -429,6 +428,15 @@ def list_windows(skip_pid=None):
             return True
         if user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW:
             return True
+        # 只留"任务栏上有按钮"的应用窗口：有 owner 的对话框/托盘后台子窗排除
+        try:
+            GW_OWNER = 4
+            if user32.GetWindow(ctypes.c_void_p(int(hwnd)), GW_OWNER):
+                return True
+            # 没有 WS_EX_APPWINDOW 且 unowned 的也通常在任务栏，但最小化/托盘伪隐藏
+            # 仍靠 visible/owner 判定；这里只排除显式的无任务栏工具窗
+        except Exception:                              # noqa: BLE001
+            pass
         cloaked = wt.DWORD(0)
         try:
             if dwm.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED,
@@ -751,6 +759,112 @@ def window_rect(hwnd):
     except Exception:
         pass
     return _out(gr)
+
+
+def capture_window(hwnd, out_w, out_h):
+    """用 PrintWindow 抓**窗口自身**的内容（后台/被遮挡也能抓到，不依赖桌面截屏）。
+
+    返回 (bgra_bytes, out_w, out_h) 或 None。
+    PW_RENDERFULLCONTENT(0x2) 能拿到 DWM 合成后的完整内容（浏览器/Electron 等）；
+    部分硬件加速窗口可能返回黑帧。尺寸不一致时用 GDI StretchBlt 缩放到目标
+    尺寸（不再依赖 numpy）。
+    """
+    try:
+        u32 = ctypes.windll.user32
+        g32 = ctypes.windll.gdi32
+        rc = _Rect()
+        u32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Rect)]
+        u32.GetWindowRect.restype = ctypes.c_int
+        if not u32.GetWindowRect(ctypes.c_void_p(int(hwnd)), ctypes.byref(rc)):
+            return None
+        w, h = int(rc.right - rc.left), int(rc.bottom - rc.top)
+        if w <= 0 or h <= 0 or w > 16384 or h > 16384:
+            return None
+        tw, th = (int(out_w), int(out_h)) if (out_w and out_h) else (w, h)
+        if tw <= 0 or th <= 0:
+            return None
+        # 64 位下 GDI 句柄必须声明 argtypes/restype，否则返回值被截成 32 位
+        u32.GetDC.argtypes = [ctypes.c_void_p]
+        u32.GetDC.restype = ctypes.c_void_p
+        u32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        u32.ReleaseDC.restype = ctypes.c_int
+        u32.PrintWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+        u32.PrintWindow.restype = ctypes.c_int
+        g32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+        g32.CreateCompatibleDC.restype = ctypes.c_void_p
+        g32.DeleteDC.argtypes = [ctypes.c_void_p]
+        g32.DeleteDC.restype = ctypes.c_int
+        g32.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                         ctypes.c_uint, ctypes.c_void_p,
+                                         ctypes.c_void_p, ctypes.c_uint]
+        g32.CreateDIBSection.restype = ctypes.c_void_p
+        g32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        g32.SelectObject.restype = ctypes.c_void_p
+        g32.DeleteObject.argtypes = [ctypes.c_void_p]
+        g32.DeleteObject.restype = ctypes.c_int
+        g32.StretchBlt.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_uint]
+        g32.StretchBlt.restype = ctypes.c_int
+        g32.SetStretchBltMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        g32.SetStretchBltMode.restype = ctypes.c_int
+        g32.SetBrushOrgEx.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_void_p]
+        g32.SetBrushOrgEx.restype = ctypes.c_int
+
+        def _mk_dib(dc, ww, hh):
+            bmi = _BitmapInfo()
+            bmi.bmiHeader.biSize = ctypes.sizeof(_BitmapInfoHeader)
+            bmi.bmiHeader.biWidth = ww
+            bmi.bmiHeader.biHeight = -hh          # 负高度 = top-down
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0
+            pbits = ctypes.c_void_p()
+            hb = g32.CreateDIBSection(dc, ctypes.byref(bmi), 0,
+                                      ctypes.byref(pbits), None, 0)
+            return hb, pbits
+
+        screen = u32.GetDC(None)
+        mem = g32.CreateCompatibleDC(screen)
+        data = None
+        if mem:
+            hbmp, bits = _mk_dib(mem, w, h)
+            if hbmp:
+                old = g32.SelectObject(mem, hbmp)
+                ok = u32.PrintWindow(ctypes.c_void_p(int(hwnd)), mem, 2)
+                if ok:
+                    if (tw, th) == (w, h):
+                        data = ctypes.string_at(bits, w * h * 4)
+                    else:
+                        mem2 = g32.CreateCompatibleDC(screen)
+                        if mem2:
+                            hbmp2, bits2 = _mk_dib(mem2, tw, th)
+                            if hbmp2:
+                                old2 = g32.SelectObject(mem2, hbmp2)
+                                g32.SetStretchBltMode(mem2, HALFTONE)
+                                g32.SetBrushOrgEx(mem2, 0, 0, None)
+                                ok2 = g32.StretchBlt(mem2, 0, 0, tw, th,
+                                                     mem, 0, 0, w, h, SRCCOPY)
+                                if ok2:
+                                    data = ctypes.string_at(bits2, tw * th * 4)
+                                g32.SelectObject(mem2, old2)
+                                g32.DeleteObject(hbmp2)
+                            g32.DeleteDC(mem2)
+                g32.SelectObject(mem, old)
+                g32.DeleteObject(hbmp)
+            g32.DeleteDC(mem)
+        if screen:
+            u32.ReleaseDC(None, screen)
+        if not data:
+            return None
+        # 全黑/全透明也算失败，让上层可以退回别的方式
+        if not any(data[0:4000]):
+            return None
+        return data, tw, th
+    except Exception:                                  # noqa: BLE001
+        return None
 
 
 class GdiCapture(object):

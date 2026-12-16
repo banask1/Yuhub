@@ -1213,6 +1213,37 @@ def _runas_launch(exe_path, args):
 
 # ================================================================ 替换器侧
 
+def update_log_path():
+    """主程序侧更新日志：%LOCALAPPDATA%\\Yuhub\\update\\update.log。
+
+    记录检查更新、发现新版本、弹窗选择、下载/校验/启动替换器等每一步，
+    与替换器自己的 replace.log 配套；检测到新版时一定有日志可查。
+    """
+    d = update_dir()
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        return ""
+    return os.path.join(d, "update.log")
+
+
+def log_event(msg):
+    """写一行更新日志（尽力而为，失败绝不影响更新流程）。"""
+    p = update_log_path()
+    if not p:
+        return
+    try:
+        try:
+            if os.path.exists(p) and os.path.getsize(p) > 1024 * 1024:
+                os.replace(p, p + ".old")
+        except OSError:
+            pass
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
 def updater_log_path():
     """替换器日志路径：%LOCALAPPDATA%\\Yuhub\\update\\replace.log。
 
