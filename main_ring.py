@@ -230,10 +230,10 @@ SPLIT_MS = 520
 SPLIT_DUR_MS = 520
 ZOOM_MS = 700
 SPIN_DEG = 60.0
-COLLAPSE_MS = 800
-MORPH_MS = 500
-CLOSE_MORPH_MS = 1140      # 关闭：页面→球（约 1s）
-CLOSE_SHRINK_MS = 520
+COLLAPSE_MS = 340          # 收缩：从 800 压缩，保持顺滑但不拖沓
+MORPH_MS = 240             # 形变：从 500 压缩
+CLOSE_MORPH_MS = 420       # 关闭：页面→球（从 1140 压缩）
+CLOSE_SHRINK_MS = 260      # 从 520 压缩
 RETURN_MS = 200        # 页面关闭后：光球从关闭点「水滴」挪回屏幕中心
 RECENTER_MS = 90      # 关闭回菜单前，把窗口平滑移到屏幕正中央
 EXIT_MS = 900          # 退出动画总时长（球回中心淡出 + 白光球缩小淡出）
@@ -251,20 +251,36 @@ PAGE_W_R = 0.58
 PAGE_H_R = 0.70
 PAGE_RADIUS = 18
 
+# ---- 设计系统（单一数据源）----
+# 主题：深色宇宙底 + 悬浮浅色玻璃页。层级靠「页面更暗、卡片更亮 + 投影」表达，
+# 而不是靠描边深浅。所有对比度按 WCAG AA 校准（正文 ≥4.5:1）。
 BG = QColor(21, 21, 26)
 BALL_COLOR = QColor(255, 255, 255)
 RING_GRAY = QColor(150, 152, 158)
 RING_SKY = QColor(56, 189, 248)
 TEXT_COLOR = QColor(214, 214, 220)
-PAGE_BG = QColor(247, 247, 249)
-PAGE_LINE = QColor(226, 226, 232)
-PAGE_TITLE = QColor(30, 30, 34)
-PAGE_DESC = QColor(120, 120, 130)
-CARD_BG = QColor(238, 239, 244)
+PAGE_BG = QColor(243, 244, 248)      # 页面玻璃底（比卡片暗一档，卡片才"浮"起来）
+PAGE_LINE = QColor(226, 228, 236)
+PAGE_TITLE = QColor(24, 26, 32)      # 主文字 ≈14:1
+PAGE_DESC = QColor(92, 96, 110)      # 次文字 ≈6.4:1（原 120 只有 4.0:1，不达标）
+PAGE_MUTED = QColor(124, 128, 140)   # 三级弱信息（仅非关键说明）
+CARD_BG = QColor(255, 255, 255)      # 抬升表面：纯白
+CARD_HOVER = QColor(248, 250, 254)   # hover 提亮底色
+CARD_PRESS = QColor(240, 244, 250)   # press 压下底色
+SHADOW_COLOR = QColor(18, 24, 40)    # 统一投影色（偏冷）
+# 图表/进度用高饱和色；文字用加深版本，保证浅底可读（≥4.5:1）
 C_CPU = QColor(56, 189, 248)
 C_GPU = QColor(168, 120, 255)
 C_MEM = QColor(52, 199, 120)
 C_DISK = QColor(245, 166, 66)
+C_CPU_INK = QColor(14, 116, 144)     # ≈5.3:1 on white
+C_GPU_INK = QColor(109, 40, 217)     # ≈7.6:1
+C_MEM_INK = QColor(21, 128, 61)      # ≈5.0:1
+C_DISK_INK = QColor(180, 83, 9)      # ≈4.8:1
+RING_SKY_INK = QColor(11, 111, 168)  # 浅底天蓝文字 ≈6.3:1
+DANGER = QColor(180, 35, 24)         # 危险按钮底（白字 ≥4.5:1）
+CORNER_CARD = 14.0
+CORNER_PAGE = 20.0
 
 # C盘清理规则的分组标签配色（背景, 文字）
 CLEAN_GROUP_COLORS = {
@@ -295,19 +311,17 @@ HOME_OPTIONS = [
 HOME_TOGGLE_ROWS = (2, 3, 4)
 
 
-def _ease_out_back(t):
-    c1 = 1.70158
-    c3 = c1 + 1.0
-    t -= 1.0
-    return 1.0 + c3 * t ** 3 + c1 * t ** 2
+def _ease_out_quint(t):
+    """指数缓出（0→1，无过冲）——对应 CSS cubic-bezier(0.16,1,0.3,1)。
 
-
-def _ease_out_back(t):
-    """回弹缓动（0→1 略过冲），用于图标弹入。"""
+    用于图标/元素的"自信入场"：快起慢收，干净利落，不用弹跳。
+    保留 _ease_out_back 别名以兼容既有调用点，但不再产生过冲。
+    """
     t = _clamp(t)
-    c1 = 1.70158
-    c3 = c1 + 1.0
-    return 1.0 + c3 * (t - 1.0) ** 3 + c1 * (t - 1.0) ** 2
+    return 1.0 - (1.0 - t) ** 5
+
+
+_ease_out_back = _ease_out_quint
 
 
 def _ease_in_out_cubic(t):
@@ -350,6 +364,30 @@ def _app_exe(a):
 
 def _clamp(t, lo=0.0, hi=1.0):
     return max(lo, min(hi, t))
+
+
+def _drop_shadow(p, rect, radius, blur=14, dy=5, alpha=26, spread=0.0):
+    """给圆角卡片垫一层柔和投影，建立「环 < 页 < 模态」的高度层级。
+
+    QPainter 无原生高斯模糊，用由外到内、逐层收紧且递增透明度的圆角矩形
+    近似，视觉上等价于 offset+blur 阴影。必须在填充卡片本体之前调用；
+    不改变调用方的 pen/brush。blur/dy 单位为 px（逻辑像素）。
+    """
+    if rect.isEmpty() or alpha <= 0:
+        return
+    p.save()
+    p.setPen(Qt.NoPen)
+    layers = 5
+    for k in range(layers, 0, -1):
+        f = k / float(layers)                       # 1=最外，0=最内
+        grow = blur * f + spread
+        a = int(alpha * (1.0 - f) ** 1.7 + alpha * 0.12)
+        sh = QRectF(rect.left() - grow, rect.top() - grow * 0.45 + dy * f,
+                    rect.width() + 2 * grow, rect.height() + 2 * grow)
+        p.setBrush(QColor(SHADOW_COLOR.red(), SHADOW_COLOR.green(),
+                          SHADOW_COLOR.blue(), a))
+        p.drawRoundedRect(sh, radius + grow * 0.5, radius + grow * 0.5)
+    p.restore()
 
 
 def _draw_orb_shadow(p, cx, cy, r, strength=1.0):
@@ -717,6 +755,13 @@ class MainRing(QWidget):
         except Exception:                              # noqa: BLE001
             pass
         self._hover = -1
+        self._mouse_pos = None       # 页面内鼠标逻辑坐标（用于卡片 hover/press 反馈）
+        self._mouse_down = False
+        self._press_rect = None      # 当前按下的命中矩形（press 视觉反馈）
+        self._close_hover = False    # 页面关闭按钮 hover 态
+        self._press_timer = QTimer(self)
+        self._press_timer.setSingleShot(True)
+        self._press_timer.timeout.connect(self._clear_press)
         self.setMouseTracking(True)
         self._close_btn = None
         self._drag = None
@@ -791,6 +836,12 @@ class MainRing(QWidget):
         # _opt_anim 是 0~1 的滑动进度（做开关动画用）。
         self._opt_on = [False] * len(HOME_OPTIONS)
         self._opt_anim = [0.0] * len(HOME_OPTIONS)
+        # 老版本把自启写在 Run 键里（提权 exe 会被系统静默跳过）→ 自动迁移成计划任务
+        try:
+            import autostart
+            autostart.migrate_legacy()
+        except Exception:                              # noqa: BLE001
+            pass
         self._sync_opt_states(instant=True)
         self._build_tray()
         # 单实例恢复通知：重复双击 exe 时不再由外部 ShowWindow 硬拉窗口，
@@ -1448,6 +1499,10 @@ class MainRing(QWidget):
         elif sel == 1:
             hits += list(getattr(self, "_cln_btns", []))
             hits += [r for _, r in getattr(self, "_cln_checks", [])]
+            if getattr(self, "_cln_rescan_btn", None) is not None:
+                hits.append(self._cln_rescan_btn)
+            if getattr(self, "_clean_confirm_btns", None):
+                hits += list(self._clean_confirm_btns)
         elif sel == 2:
             hits += list(getattr(self, "_mem_btns", []))
         elif sel == 3:
@@ -1484,6 +1539,8 @@ class MainRing(QWidget):
             hits += list(getattr(self, "_drawer_btns", {}).values())
             hits += [r for _, r in getattr(self, "_disk_dl_btns", [])]
             hits += [r for _, r in getattr(self, "_content_btns", [])]
+            hits += list(getattr(self, "_disk_member_btns", []))
+            hits += list(getattr(self, "_disk_member_dl", []))
         elif sel == 6:
             for r in (getattr(self, "_lan_toggle", None),
                       getattr(self, "_lan_room_input", None),
@@ -1495,14 +1552,15 @@ class MainRing(QWidget):
                       getattr(self, "_lan_port_btn", None)):
                 if r is not None:
                     hits.append(r)
+            # 局域网成员列表的复制按钮（原来误写成第二个 elif sel==6，永不生效）
+            hits += [r for _ip, r in getattr(self, "_lan_member_copy", [])]
+            hits += [r for _, r in getattr(self, "_lan_menu_items", [])]
         elif sel == 7:
             for r in (getattr(self, "_accel_toggle", None),
                       getattr(self, "_accel_retest_btn", None)):
                 if r is not None:
                     hits.append(r)
             hits += list(getattr(self, "_accel_target_btns", {}).values())
-        elif sel == 6:
-            hits += [r for _ip, r in getattr(self, "_lan_member_copy", [])]
         return hits
 
     def set_hover(self, i):
@@ -1639,17 +1697,36 @@ class MainRing(QWidget):
         if self._about:
             self._paint_about(p)
         if self._toast and self._clock < self._toast_until:
+            # 淡入 140ms / 淡出 260ms，指数缓出；长文案按窗口宽省略，防止溢出
+            fade_in = _clamp((self._clock - getattr(self, "_toast_start", 0)) / 140.0)
+            fade_out = _clamp((self._toast_until - self._clock) / 260.0)
+            a = int(255 * (1.0 - (1.0 - fade_in) ** 3) * (fade_out ** 2))
             tf = QFont("Microsoft YaHei")
             tf.setPixelSize(int(self._S * 0.026))
+            tf.setWeight(QFont.Medium)
             p.setFont(tf)
             fm = p.fontMetrics()
-            tw = fm.horizontalAdvance(self._toast)
-            box = QRectF(self._cx - tw / 2 - 16, self.height() - 48, tw + 32, 34)
+            maxw = self.width() - 64
+            txt = fm.elidedText(self._toast, Qt.ElideRight, int(maxw - 44))
+            tw = min(fm.horizontalAdvance(txt), maxw - 44)
+            bw = tw + 48
+            box = QRectF(self._cx - bw / 2, self.height() - 52, bw, 38)
+            p.save()
+            p.setOpacity(a / 255.0)
+            _drop_shadow(p, box, 19, blur=8, dy=3, alpha=40)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(0, 0, 0, 175))
-            p.drawRoundedRect(box, 17, 17)
-            p.setPen(QColor(255, 255, 255))
-            p.drawText(box, Qt.AlignCenter, self._toast)
+            p.setBrush(QColor(32, 34, 42, 238))
+            p.drawRoundedRect(box, 19, 19)
+            # 语义色条：error 红 / success 绿 / info 天蓝
+            _kind = getattr(self, "_toast_kind", "info")
+            accent = {"error": QColor(240, 90, 80), "success": QColor(52, 199, 120),
+                      "info": RING_SKY}.get(_kind, RING_SKY)
+            p.setPen(Qt.NoPen)
+            p.setBrush(accent)
+            p.drawRoundedRect(QRectF(box.left() + 9, box.center().y() - 9, 4, 18), 2, 2)
+            p.setPen(QColor(246, 247, 250))
+            p.drawText(box.adjusted(20, 0, -12, 0), Qt.AlignVCenter, txt)
+            p.restore()
         p.end()
 
     # ---- 环形态 ----
@@ -1852,18 +1929,19 @@ class MainRing(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(QPointF(x, y), br + grow * 0.5, br + grow * 0.5)
         if name and name_alpha > 4:
-            bold_font = QFont(font)
-            bold_font.setWeight(QFont.Black)   # 最粗档白色字
-            p.setFont(bold_font)
+            name_font = QFont(font)
+            name_font.setWeight(QFont.DemiBold)   # 收敛到中等字重，靠描边保证可读
+            p.setFont(name_font)
             ty = y + br + ring_w + 6
             txt = PARTITIONS[i]
             fm = p.fontMetrics()
             tw = fm.horizontalAdvance(txt)
             path = QPainterPath()
-            path.addText(x - tw / 2.0, ty + fm.ascent(), font, txt)
-            # 白色字 + 黑描边（保留）
-            p.setPen(QPen(QColor(0, 0, 0, name_alpha),
-                          max(0.45, font.pixelSize() * 0.032),
+            # 用同一字体绘制路径，避免 font/metric 不一致导致文字偏移
+            path.addText(x - tw / 2.0, ty + fm.ascent(), name_font, txt)
+            # 白色字 + 深色描边（任意桌面壁纸下都清晰）
+            p.setPen(QPen(QColor(30, 34, 44, name_alpha),
+                          max(0.5, font.pixelSize() * 0.05),
                           Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             p.setBrush(QColor(255, 255, 255, name_alpha))
             p.drawPath(path)
@@ -2204,13 +2282,15 @@ class MainRing(QWidget):
 
     # ---- 页面外壳（标题/副标题/关闭），返回内容区 ----
     def _page_frame(self, p, rect, idx, subtitle):
+        # 投影：页面是漂浮在深色宇宙底上的玻璃，必须有柔和下落阴影才"立"得住
+        _drop_shadow(p, rect, CORNER_PAGE, blur=18, dy=8, alpha=34)
         p.setPen(QPen(PAGE_LINE, 1))
         p.setBrush(QBrush(PAGE_BG))
-        p.drawRoundedRect(rect, PAGE_RADIUS, PAGE_RADIUS)
+        p.drawRoundedRect(rect, CORNER_PAGE, CORNER_PAGE)
         pad = 22.0
         tf = QFont("Microsoft YaHei")
-        tf.setPixelSize(int(rect.height() * 0.052))
-        tf.setWeight(QFont.Bold)
+        tf.setPixelSize(int(rect.height() * 0.050))
+        tf.setWeight(QFont.DemiBold)          # 从 Bold 收敛到 DemiBold，更克制
         p.setFont(tf)
         p.setPen(PAGE_TITLE)
         p.drawText(QRectF(rect.left() + pad, rect.top() + pad * 0.45,
@@ -2223,14 +2303,17 @@ class MainRing(QWidget):
         p.drawText(QRectF(rect.left() + pad, rect.top() + rect.height() * 0.101,
                           rect.width() - pad * 2, rect.height() * 0.040),
                    Qt.AlignLeft | Qt.AlignVCenter, subtitle)
-        dia = rect.height() * 0.072
+        # 关闭按钮：默认低调、hover 变浅红底 + 红叉，提供明确的点击反馈
+        dia = rect.height() * 0.068
         cr = QRectF(rect.right() - pad - dia, rect.top() + pad * 0.45, dia, dia)
+        close_hover = bool(getattr(self, "_close_hover", False))
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(226, 226, 232))
+        p.setBrush(QColor(252, 232, 232) if close_hover else QColor(236, 238, 244))
         p.drawEllipse(cr)
-        p.setPen(QPen(PAGE_DESC, max(1.5, dia * 0.09)))
+        xcol = DANGER if close_hover else QColor(96, 99, 112)
+        p.setPen(QPen(xcol, max(1.6, dia * 0.085), Qt.SolidLine, Qt.RoundCap))
         p.setBrush(Qt.NoBrush)
-        ins = dia * 0.32
+        ins = dia * 0.30
         p.drawLine(QPointF(cr.left() + ins, cr.top() + ins),
                    QPointF(cr.right() - ins, cr.bottom() - ins))
         p.drawLine(QPointF(cr.right() - ins, cr.top() + ins),
@@ -2239,10 +2322,17 @@ class MainRing(QWidget):
         return QRectF(rect.left() + pad, rect.top() + rect.height() * 0.145,
                       rect.width() - 2 * pad, rect.height() * 0.80)
 
-    def _draw_option_card(self, p, card, title, desc, cf, df):
+    def _draw_option_card(self, p, card, title, desc, cf, df, hover=False, pressed=False):
+        # 卡片是抬升的白色表面：轻量投影 + hover 提亮 + press 压下
+        _drop_shadow(p, card, CORNER_CARD, blur=7, dy=3, alpha=15)
         p.setPen(Qt.NoPen)
-        p.setBrush(CARD_BG)
-        p.drawRoundedRect(card, 12, 12)
+        p.setBrush(CARD_PRESS if pressed else (CARD_HOVER if hover else CARD_BG))
+        p.drawRoundedRect(card, CORNER_CARD, CORNER_CARD)
+        if hover and not pressed:
+            p.setPen(QPen(QColor(206, 224, 246), 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5),
+                              CORNER_CARD, CORNER_CARD)
         p.setFont(cf)
         p.setPen(PAGE_TITLE)
         p.drawText(card.adjusted(16, 10, -16, -int(card.height() * 0.5)),
@@ -2284,10 +2374,17 @@ class MainRing(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(col)
         p.drawRoundedRect(track, th / 2, th / 2)
-        kr = th * 0.84
-        x0 = track.left() + kr / 2 + th * 0.06
-        x1 = track.right() - kr / 2 - th * 0.06
+        # 关态加一圈内描边，和开态区分；滑块缩小留滑动余量并垫柔和投影
+        if v < 0.5:
+            p.setPen(QPen(QColor(198, 202, 212), 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(track.adjusted(0.5, 0.5, -0.5, -0.5), th / 2, th / 2)
+        kr = th * 0.70
+        x0 = track.left() + kr / 2 + th * 0.14
+        x1 = track.right() - kr / 2 - th * 0.14
         kx = x0 + (x1 - x0) * v
+        _draw_orb_shadow(p, kx, track.center().y(), kr / 2, strength=0.55)
+        p.setPen(QPen(QColor(255, 255, 255), 1.0))
         p.setBrush(QColor(255, 255, 255))
         p.drawEllipse(QPointF(kx, track.center().y()), kr / 2, kr / 2)
 
@@ -2448,15 +2545,23 @@ class MainRing(QWidget):
         p.setPen(QColor(70, 72, 82))
         p.drawText(rr, Qt.AlignCenter, "停止" if self._cln_scanning else "重扫")
         self._cln_rescan_btn = rr
-        # 清理按钮
+        # 清理按钮：可用=危险红底白字（≥4.5:1），禁用=浅灰底深灰字（不再隐形）
+        _bh, _bp = self._card_fb(br)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(232, 90, 90) if sel_n else QColor(210, 211, 217))
+        if not sel_n:
+            p.setBrush(QColor(228, 230, 236))
+        elif _bp:
+            p.setBrush(QColor(150, 28, 20))
+        elif _bh:
+            p.setBrush(QColor(200, 42, 30))
+        else:
+            p.setBrush(DANGER)
         p.drawRoundedRect(br, 10, 10)
         bf = QFont("Microsoft YaHei")
         bf.setPixelSize(13)
         bf.setWeight(QFont.DemiBold)
         p.setFont(bf)
-        p.setPen(QColor(255, 255, 255))
+        p.setPen(QColor(255, 255, 255) if sel_n else QColor(110, 114, 124))
         p.drawText(br, Qt.AlignCenter, "清理")
         self._cln_btns.append(br)
 
@@ -2663,7 +2768,7 @@ class MainRing(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(CARD_BG)
         p.drawRoundedRect(cancel, 10, 10)
-        p.setBrush(QColor(232, 90, 90))
+        p.setBrush(DANGER)
         p.drawRoundedRect(ok, 10, 10)
         bf = QFont("Microsoft YaHei")
         bf.setPixelSize(int(bh * 0.5))
@@ -2942,7 +3047,7 @@ class MainRing(QWidget):
             cbh = rh * 0.34
             cbr = QRectF(r.right() - cbw - 10, r.top() + 6, cbw, cbh)
             done = tk["frac"] >= 1 or tk.get("state") in ("失败", "已取消")
-            col2 = QColor(232, 90, 90)
+            col2 = DANGER
             p.setPen(QPen(col2, 1.4))
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(cbr, 6, 6)
@@ -3350,7 +3455,7 @@ class MainRing(QWidget):
         p.setPen(QPen(RING_SKY, 1))
         p.setBrush(QColor(255, 255, 255))
         p.drawRoundedRect(gi, 6, 6)
-        p.setPen(RING_SKY)
+        p.setPen(RING_SKY_INK)
         p.drawText(gi, Qt.AlignCenter, "随机")
         self._lan_gen = gi
         # 行2：密码 / 节点 / 端口
@@ -3403,7 +3508,7 @@ class MainRing(QWidget):
         y3 = y2 + rh + 8
         jb = QRectF(top.left() + pad, y3, min(110.0, W * 0.24), rh)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(232, 90, 90) if self._lan_on else RING_SKY)
+        p.setBrush(DANGER if self._lan_on else RING_SKY)
         p.drawRoundedRect(jb, 8, 8)
         p.setPen(QColor(255, 255, 255))
         p.drawText(jb, Qt.AlignCenter, "退出房间" if self._lan_on else "进入房间")
@@ -3416,7 +3521,7 @@ class MainRing(QWidget):
         p.setPen(QPen(RING_SKY, 1))
         p.setBrush(QColor(255, 255, 255))
         p.drawRoundedRect(cp, 6, 6)
-        p.setPen(RING_SKY)
+        p.setPen(RING_SKY_INK)
         p.drawText(cp, Qt.AlignCenter, "复制")
         self._lan_copy_btn = cp
         # ---------- 下：左成员 / 右日志 ----------
@@ -3478,7 +3583,7 @@ class MainRing(QWidget):
             p.setPen(QPen(RING_SKY, 1))
             p.setBrush(QColor(255, 255, 255))
             p.drawRoundedRect(cpb, 5, 5)
-            p.setPen(RING_SKY)
+            p.setPen(RING_SKY_INK)
             p.drawText(cpb, Qt.AlignCenter, "复制")
             self._lan_member_copy.append((m.get("ip", ""), cpb))
             if int(m.get("ss") or 0) > 0:
@@ -3598,6 +3703,9 @@ class MainRing(QWidget):
         self._content_btns = []
         self._content_refresh = None
         self._share_member_view = []
+        # 每帧重建：不清空会导致打开成员云盘后命中区无限增长（内存泄漏 + 遍历变慢）
+        self._disk_member_btns = []
+        self._disk_member_dl = []
         sf = QFont("Microsoft YaHei")
         sf.setPixelSize(int(rect.height() * 0.017))
         tf = QFont("Microsoft YaHei")
@@ -3637,7 +3745,7 @@ class MainRing(QWidget):
         x = tb.right() - 10 - bw
         btn = QRectF(x, tb.top() + (th - bh) / 2, bw, bh)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(232, 90, 90) if self._share_on else RING_SKY)
+        p.setBrush(DANGER if self._share_on else RING_SKY)
         p.drawRoundedRect(btn, 6, 6)
         p.setFont(sf)
         p.setPen(QColor(255, 255, 255))
@@ -3777,7 +3885,7 @@ class MainRing(QWidget):
                 p.setBrush(QColor(255, 255, 255))
                 p.drawRoundedRect(rb, 5, 5)
                 p.setFont(sf)
-                p.setPen(RING_SKY)
+                p.setPen(RING_SKY_INK)
                 p.drawText(rb, Qt.AlignCenter, "刷新")
                 self._content_refresh = rb
                 self._load_windows(False)
@@ -4100,7 +4208,7 @@ class MainRing(QWidget):
                        Qt.AlignLeft | Qt.AlignTop, meta)
             br = QRectF(r.right() - bw - 10, r.center().y() - brh / 2, bw, brh)
             ok = a.get("removable", True)
-            p.setBrush(QColor(232, 90, 90) if ok else QColor(150, 152, 160))
+            p.setBrush(DANGER if ok else QColor(150, 152, 160))
             p.drawRoundedRect(br, 8, 8)
             p.setFont(bf)
             p.setPen(QColor(255, 255, 255) if ok else QColor(226, 228, 232))
@@ -4159,7 +4267,7 @@ class MainRing(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(CARD_BG)
         p.drawRoundedRect(cancel, 10, 10)
-        p.setBrush(QColor(232, 90, 90))
+        p.setBrush(DANGER)
         p.drawRoundedRect(ok, 10, 10)
         bf = QFont("Microsoft YaHei")
         bf.setPixelSize(int(bh * 0.5))
@@ -4386,6 +4494,10 @@ class MainRing(QWidget):
         self._cln_scanning = False
         self._cln_scanner = None
         self._cln_sel_mode = None
+        # 关键：本轮已终结（正常完成或用户取消）。把进度拉满让守卫成立，
+        # 否则取消时 count<total，_paint_cleaner 每帧会立刻重扫，"停止"失效。
+        # 手动重扫走 _force_clean_scan，会先清 _cln_scan_started，不受影响。
+        self._cln_scanned_count = self._cln_total_rules
         try:
             from cleaner import human_bytes
             h = human_bytes(int(total or 0))
@@ -4866,9 +4978,20 @@ class MainRing(QWidget):
         self._load_apps_async(force=True)
         self.update()
 
-    def _set_toast(self, msg):
+    def _set_toast(self, msg, kind=None):
         self._toast = msg
+        self._toast_start = self._clock
         self._toast_until = self._clock + 3200
+        if kind is None:
+            # 由文案推断语义色，避免改动所有调用点
+            m = (msg or "")
+            if any(k in m for k in ("失败", "错误", "异常", "不可用", "无法")):
+                kind = "error"
+            elif any(k in m for k in ("完成", "成功", "已就绪", "已清理", "已优化", "已是最新")):
+                kind = "success"
+            else:
+                kind = "info"
+        self._toast_kind = kind
         self.update()
 
     def _sync_opt_states(self, instant=False):
@@ -4915,12 +5038,15 @@ class MainRing(QWidget):
         try:
             import autostart
             cur = autostart.is_enabled()
-            ok, _info = autostart.set_enabled(not cur)
+            ok, info = autostart.set_enabled(not cur)
             self._sync_opt_states()
             if ok:
-                self._set_toast("开机自启已" + ("关闭" if cur else "开启"))
+                if cur:
+                    self._set_toast("开机自启已关闭")
+                else:
+                    self._set_toast("开机自启已开启：登录后自动驻留托盘")
             else:
-                self._set_toast("自启设置失败：%s" % (_info or ""))
+                self._set_toast("自启设置失败：%s" % (info or "未知错误"))
             self.update()
         except Exception as exc:                       # noqa: BLE001
             self._set_toast("自启操作失败：%s" % exc)
@@ -6826,22 +6952,26 @@ class MainRing(QWidget):
         df.setPixelSize(int(rect.height() * 0.026))
         for k, (title, desc) in enumerate(HOME_OPTIONS):
             r = QRectF(content.left(), oy + k * (oh + og), content.width(), oh)
+            hov, prs = self._card_fb(r)
             if k == 0:
                 self._draw_option_card(p, r, title,
-                                       self._nickname or "点击设置昵称", cf, df)
+                                       self._nickname or "点击设置昵称", cf, df,
+                                       hover=hov, pressed=prs)
                 p.setFont(cf)
-                p.setPen(RING_SKY if self._nickname else PAGE_DESC)
+                p.setPen(RING_SKY_INK if self._nickname else PAGE_DESC)
                 p.drawText(QRectF(r.right() - 190, r.top(), 174, oh),
                            Qt.AlignRight | Qt.AlignVCenter,
                            self._nickname or "未设置")
             elif k == 1:
-                self._draw_option_card(p, r, title, desc, cf, df)
+                self._draw_option_card(p, r, title, desc, cf, df,
+                                       hover=hov, pressed=prs)
                 av = oh * 0.52
                 self._draw_avatar(p, QRectF(r.right() - av - 16,
                                             r.center().y() - av / 2, av, av),
                                   self._nickname)
             else:
-                self._draw_option_card(p, r, title, desc, cf, df)
+                self._draw_option_card(p, r, title, desc, cf, df,
+                                       hover=hov, pressed=prs)
                 if k in HOME_TOGGLE_ROWS:
                     # 只有 SAC / 开机自启有开关；动画进度用 _opt_anim 插值
                     self._draw_switch(p, QRectF(r.right() - 66, r.top(), 56, oh),
@@ -6872,9 +7002,14 @@ class MainRing(QWidget):
         p.drawRoundedRect(QRectF(track.left(), yy, 4, hh), 2, 2)
 
     def _draw_stat_card(self, p, r, kind, label, col, is_bar):
+        # 图表色（高饱和）与文字色（加深）分离：数值必须 ≥4.5:1 才清晰
+        ink = {"cpu": C_CPU_INK, "gpu": C_GPU_INK, "mem": C_MEM_INK,
+               "disk": C_DISK_INK}.get(kind, PAGE_TITLE)
+        hov, prs = self._card_fb(r)
+        _drop_shadow(p, r, CORNER_CARD, blur=7, dy=3, alpha=15)
         p.setPen(Qt.NoPen)
-        p.setBrush(CARD_BG)
-        p.drawRoundedRect(r, 12, 12)
+        p.setBrush(CARD_PRESS if prs else (CARD_HOVER if hov else CARD_BG))
+        p.drawRoundedRect(r, CORNER_CARD, CORNER_CARD)
         lf = QFont("Microsoft YaHei")
         lf.setPixelSize(int(r.height() * 0.15))
         lf.setWeight(QFont.DemiBold)
@@ -6888,7 +7023,7 @@ class MainRing(QWidget):
         vf.setPixelSize(int(r.height() * 0.22))
         vf.setWeight(QFont.Bold)
         p.setFont(vf)
-        p.setPen(col)
+        p.setPen(ink)
         txt = ("已用 %d%%" if kind == "disk" else "%d%%") % int(val * 100)
         p.drawText(head, Qt.AlignRight | Qt.AlignVCenter, txt)
         graph = QRectF(r.left() + 12, r.top() + r.height() * 0.34,
@@ -7217,9 +7352,16 @@ class MainRing(QWidget):
         if self._state != "ring":
             if self._state == "page":
                 ppos = ev.position()
-                hit = any(r.contains(ppos) for r in self._page_hits())
+                self._mouse_pos = QPointF(ppos)
+                # 页面关闭按钮的 hover 反馈
+                ch = bool(self._close_rect and self._close_rect.contains(ppos))
+                if ch != self._close_hover:
+                    self._close_hover = ch
+                    self.update()
+                hit = ch or any(r.contains(ppos) for r in self._page_hits())
                 self.setCursor(Qt.PointingHandCursor if hit else Qt.ArrowCursor)
             else:
+                self._mouse_pos = None
                 self.setCursor(Qt.ArrowCursor)
             return
         pos = ev.position()
@@ -7233,8 +7375,24 @@ class MainRing(QWidget):
             self.setCursor(Qt.PointingHandCursor if hit >= 0 else Qt.ArrowCursor)
             self.update()
 
+    def _clear_press(self):
+        if self._press_rect is not None:
+            self._press_rect = None
+            self._mouse_down = False
+            self.update()
+
     def mousePressEvent(self, ev):
         pos = ev.position()
+        self._mouse_down = True
+        self._mouse_pos = QPointF(pos)
+        # 命中卡片时记录 press 矩形，150ms 后复位（模拟按下的按压反馈）
+        if self._state == "page":
+            for r in self._page_hits():
+                if r.contains(pos):
+                    self._press_rect = QRectF(r)
+                    self._press_timer.start(150)
+                    self.update()
+                    break
         if self._about:
             self._about = False
             self.update()
@@ -7674,10 +7832,13 @@ class MainRing(QWidget):
     def wheelEvent(self, ev):
         dy = ev.angleDelta().y() * 0.5
         if self._state == "page":
-            if self._sel == 0 and self._home_detail is None:
-                self._home_scroll = max(0.0, min(
-                    self._home_scroll - dy, getattr(self, "_home_scroll_max", 0.0)))
-                self.update()
+            if self._sel == 0:
+                # 详情页内容固定一屏：吞掉滚轮避免落到 super() 造成误触；
+                # 列表页则复用 _home_scroll 滚动。
+                if self._home_detail is None:
+                    self._home_scroll = max(0.0, min(
+                        self._home_scroll - dy, getattr(self, "_home_scroll_max", 0.0)))
+                    self.update()
                 return
             if self._sel == 1:
                 self._cln_scroll = max(0.0, min(
@@ -7718,13 +7879,26 @@ class MainRing(QWidget):
 
     def mouseReleaseEvent(self, ev):
         self._drag = None
+        self._mouse_down = False
         self._close_hold = False
         self._close_hold_ms = 0.0
 
     def leaveEvent(self, ev):
+        self._mouse_pos = None
+        if self._close_hover:
+            self._close_hover = False
+            self.update()
         if self._hover != -1:
             self._hover = -1
             self.update()
+
+    def _card_fb(self, r):
+        """返回矩形当前的 hover/pressed 布尔值，供各绘制函数统一取用。"""
+        mp = self._mouse_pos
+        hov = bool(mp is not None and r.contains(mp))
+        prs = bool(hov and self._mouse_down and self._press_rect is not None
+                   and self._press_rect.intersects(r))
+        return hov, prs
 
 
 if __name__ == "__main__":

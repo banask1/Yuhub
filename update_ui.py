@@ -11,6 +11,7 @@
 import threading
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QProgressBar,
     QPushButton, QScrollArea, QWidget,
@@ -20,39 +21,39 @@ from PySide6.QtWidgets import (
 _QSS = """
 QDialog { background: transparent; }
 QFrame#DialogFrame {
-    background: #FCFCFD;
-    border: 1px solid #D9DCE5;
-    border-radius: 16px;
+    background: #FFFFFF;
+    border: 1px solid #E2E4EC;
+    border-radius: 18px;
 }
 QLabel { font-family: "Microsoft YaHei"; color: #2A2D35; }
-QLabel#DialogTitle { font-size: 16px; font-weight: 700; color: #1F2329; }
-QLabel#CardTitle { font-size: 14px; font-weight: 600; color: #1F2329; }
-QLabel#CardDesc { font-size: 12px; color: #6B7080; }
+QLabel#DialogTitle { font-size: 16px; font-weight: 600; color: #181A20; }
+QLabel#CardTitle { font-size: 14px; font-weight: 600; color: #181A20; }
+QLabel#CardDesc { font-size: 12px; color: #5C5E6E; }
 QLabel#GroupTitle { font-size: 12px; font-weight: 600; color: #3D424D; }
-QFrame#Card { background: #F4F6FA; border: 1px solid #E3E6EE; border-radius: 10px; }
+QFrame#Card { background: #F3F4F8; border: 1px solid #E6E8F0; border-radius: 12px; }
 QPushButton#TitleButton {
     background: transparent; border: none; border-radius: 6px;
-    color: #8A8F9C; font-size: 15px;
+    color: #6B7080; font-size: 15px;
 }
-QPushButton#TitleButton:hover { background: #FDE8E8; color: #D24A4A; }
+QPushButton#TitleButton:hover { background: #FCE9E9; color: #B42318; }
 QPushButton#PrimaryButton {
-    background: #187AB8; color: #FFFFFF; border: none;
+    background: #0B6FA4; color: #FFFFFF; border: none;
     border-radius: 8px; padding: 7px 18px; font-size: 12px; font-weight: 600;
 }
-QPushButton#PrimaryButton:hover { background: #15699F; }
-QPushButton#PrimaryButton:disabled { background: #A9CDE3; }
+QPushButton#PrimaryButton:hover { background: #095A85; }
+QPushButton#PrimaryButton:disabled { background: #D7DBE3; color: #5F6673; }
 QPushButton#GhostButton {
     background: #FFFFFF; color: #4A4F5C; border: 1px solid #D9DCE5;
     border-radius: 8px; padding: 7px 14px; font-size: 12px;
 }
-QPushButton#GhostButton:hover { background: #F2F4F8; }
-QPushButton#GhostButton:disabled { color: #B0B4BE; }
+QPushButton#GhostButton:hover { background: #F3F4F8; }
+QPushButton#GhostButton:disabled { color: #5F6673; }
 QScrollArea { background: transparent; border: none; }
 QScrollArea > QWidget > QWidget { background: transparent; }
 QProgressBar {
     background: #E8EBF2; border: none; border-radius: 4px;
 }
-QProgressBar::chunk { background: #187AB8; border-radius: 4px; }
+QProgressBar::chunk { background: #0B6FA4; border-radius: 4px; }
 """
 
 
@@ -135,10 +136,20 @@ class _BaseDialog(QDialog):
         self._drag = None
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setContentsMargins(14, 14, 14, 14)
         self.frame = QFrame()
         self.frame.setObjectName("DialogFrame")
         outer.addWidget(self.frame)
+        # 模态弹窗垫柔和投影，建立比页面更高一级的高度感
+        try:
+            from PySide6.QtWidgets import QGraphicsDropShadowEffect
+            eff = QGraphicsDropShadowEffect(self.frame)
+            eff.setBlurRadius(28)
+            eff.setOffset(0, 10)
+            eff.setColor(QColor(12, 20, 38, 55))
+            self.frame.setGraphicsEffect(eff)
+        except Exception:                              # noqa: BLE001
+            pass
 
         self.root = QVBoxLayout(self.frame)
         self.root.setContentsMargins(20, 14, 20, 18)

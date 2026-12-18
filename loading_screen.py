@@ -32,7 +32,7 @@ import bisect
 import math
 import os
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QPointF
+from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QElapsedTimer
 from PySide6.QtGui import (
     QColor, QImage, QPainter, QPainterPath, QPen,
 )
@@ -138,6 +138,9 @@ class LoadingScreen(QWidget):
         self._n = len(self._frames)
 
         self._elapsed = 0.0
+        self._external_drive = False      # set_elapsed 外部驱动时不走内部计时
+        self._clock = QElapsedTimer()
+        self._clock.start()
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.timeout.connect(self._tick)
@@ -146,8 +149,9 @@ class LoadingScreen(QWidget):
 
     # ---------- 时间轴 ----------
     def set_elapsed(self, ms):
-        """供测试/外部驱动：设置已过去的时间（ms）。"""
+        """供测试/外部驱动：设置已过去的时间（ms）。之后内部计时让位，避免突跳。"""
         self._elapsed = float(ms)
+        self._external_drive = True
         self.update()
 
     def timeline(self):
@@ -179,9 +183,9 @@ class LoadingScreen(QWidget):
         return min(self._n - 1, max(0, i))
 
     def _tick(self):
-        if self._last is None:
-            self._last = 0
-        self._elapsed += 16
+        if not self._external_drive:
+            # 用真实经过时间而非固定 +16：掉帧/解码阻塞后动画不会与时钟脱节
+            self._elapsed = float(self._clock.elapsed())
         self.update()
         if self._elapsed >= self.total_ms:
             self._timer.stop()
@@ -213,6 +217,15 @@ class LoadingScreen(QWidget):
             # 收尾：带缓动曲线，柔和聚成一个**纯白**光球；聚成后保持（hold）
             k = ease_out_cubic(local) if phase == "outro" else 1.0
             rr = R * (0.72 - (0.72 - 0.16) * k)      # 半径由大到小收束（柔和感来自缓动）
+            if phase == "hold":
+                # hold 期加极缓呼吸（2.6s 周期，±3%）+ 外圈微光环：
+                # 让"还在加载"一眼可见，不再是一个静止白点像卡死。
+                breath = 1.0 + 0.03 * math.sin(self._elapsed / 1000.0 * (2 * math.pi / 2.6))
+                rr *= breath
+                halo = QColor(56, 189, 248, 26)
+                p.setPen(Qt.NoPen)
+                p.setBrush(halo)
+                p.drawEllipse(QPointF(cx, cy), rr * 1.22, rr * 1.22)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(255, 255, 255))        # 纯白实心，不要灰色渐变边缘
             p.drawEllipse(QPointF(cx, cy), rr, rr)
@@ -234,7 +247,9 @@ class LoadingScreen(QWidget):
         p.drawArc(rect, 90 * 16, -360 * 16)
 
         # 进度弧（天蓝，**逆时针**：正 span 从顶部向逆时针方向增长）
-        prog = min(1.0, self._elapsed / self.total_ms)
+        raw = min(1.0, self._elapsed / self.total_ms)
+        # 末段缓出：接近 100% 时减速收尾，避免生硬撞线
+        prog = ease_out_cubic(raw) if raw > 0.8 else raw
         if prog > 0.002:
             pen2 = QPen(RING_COLOR, wr)
             pen2.setCapStyle(Qt.RoundCap)

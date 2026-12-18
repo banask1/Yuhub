@@ -23,11 +23,14 @@ def _acquire_single_instance():
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
         k32.CreateMutexW.restype = ctypes.c_void_p
+        # Win32 约定：函数成功时 LastError 未定义（也不会自动清零）。
+        # 调用前必须显式清零，否则残留的 183 会把首个实例误判成"已运行"而秒退。
+        ctypes.set_last_error(0)
         h = k32.CreateMutexW(None, 1, "Local\\Yuhub.SingleInstance")
         err = ctypes.get_last_error()
         if not h:
             return True
-        if err == 183:                      # ERROR_ALREADY_EXISTS
+        if h and err == 183:                # ERROR_ALREADY_EXISTS
             k32.CloseHandle(h)
             return False
         _SINGLE_MUTEX = h

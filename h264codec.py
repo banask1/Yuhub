@@ -411,8 +411,12 @@ def _load_libs():
                                   ctypes.c_char_p, ctypes.c_int]
     avutil.av_opt_set.restype = ctypes.c_int
     # av_opt_set_q：设置 RATIONAL 型选项（time_base）
+    # ⚠️ C 原型是 int av_opt_set_q(void *obj, const char *name, AVRational val, int flags)，
+    # 第三个参数 AVRational 是**按值传递**（两个 int，8 字节），不是指针。
+    # 曾误声明为 c_void_p + byref(val)：x64 下会把 64 位指针当 {num,den} 解释，
+    # 产生垃圾时基（-1233665 之类）且 av_opt_set_q 返回 -34（设置从未生效）。
     avutil.av_opt_set_q.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
-                                    ctypes.c_void_p, ctypes.c_int]
+                                    _AVRational, ctypes.c_int]
     avutil.av_opt_set_q.restype = ctypes.c_int
     avutil.av_opt_get_int.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
                                       ctypes.c_int,
@@ -704,11 +708,10 @@ class H264Encoder(object):
         `Value -2584082.576271 for parameter 'time_base' out of range`。
         """
         val = _AVRational(int(num), int(den))
-        rc = self._util.av_opt_set_q(self._ctx, key.encode(),
-                                     ctypes.byref(val), 0)
+        # AVRational 按值传（见 _load_libs 里的 argtypes 注释）
+        rc = self._util.av_opt_set_q(self._ctx, key.encode(), val, 0)
         if rc < 0:
-            rc = self._util.av_opt_set_q(self._ctx, key.encode(),
-                                         ctypes.byref(val),
+            rc = self._util.av_opt_set_q(self._ctx, key.encode(), val,
                                          AV_OPT_SEARCH_CHILDREN)
         if rc < 0:
             self._set_int(key, int(num), key, soft=True)

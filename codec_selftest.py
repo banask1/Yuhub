@@ -73,6 +73,20 @@ def run(out_path):
         w, h = 320, 240
         enc = h264codec.H264Encoder(w, h, fps=15, bitrate=500000,
                                     log=lambda _m: None)
+        # 回归断言：time_base 必须真的写进 AVCodecContext == 1/fps。
+        # 曾经 av_opt_set_q 第三个参数按指针传，x64 把指针当 {num,den} 解释，
+        # 返回 -34、时基从未生效（默认 0/1），码率控制与时间轴都是错的。
+        try:
+            import ctypes
+            import h264codec as _hc
+            ctxp = ctypes.cast(enc._ctx,
+                               ctypes.POINTER(_hc._AVCodecContextPrefix))
+            tb_num = int(ctxp.contents.time_base.num)
+            tb_den = int(ctxp.contents.time_base.den)
+            add("编码器 time_base 正确写入（1/15）",
+                tb_num == 1 and tb_den == 15, "%d/%d" % (tb_num, tb_den))
+        except Exception as exc:                      # noqa: BLE001
+            add("编码器 time_base 正确写入（1/15）", False, repr(exc))
         dec = h264codec.H264Decoder(log=lambda _m: None)
         packets = []
         for i in range(12):
