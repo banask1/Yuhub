@@ -728,6 +728,8 @@ class MainRing(QWidget):
     _mem_opt_done = Signal(object)
     # 单实例通知：第二次启动 exe 时由后台监听线程触发，主线程走托盘恢复动画
     _show_requested = Signal()
+    # 通用跨线程 UI 调度：后台线程只 emit 回调，主线程队列里执行（不直接碰 QWidget）
+    _ui_call = Signal(object)
 
     def __init__(self, screen_size=None, animate=True, parent=None):
         super().__init__(parent)
@@ -894,6 +896,8 @@ class MainRing(QWidget):
                           (self._mem_opt_progress, self._on_mem_opt_progress),
                           (self._mem_opt_done, self._on_mem_opt_done)):
             sig.connect(slot)
+        # 后台线程发起的界面更新统一排队到主线程（Queued 保证跨线程安全）
+        self._ui_call.connect(self._invoke_ui, Qt.QueuedConnection)
         self._cln_scroll = 0.0
         self._cln_scroll_max = 0.0
         self._cln_btns = []
@@ -943,6 +947,8 @@ class MainRing(QWidget):
         self._accel_retest_btn = None
         # 异地联机页（成员列表）
         self._lan_on = False
+        self._lan_joining = False      # 正在后台加入（防重复点击同时起两个内核）
+        self._lan_seq = 0              # 加入请求代号：退出/重开时作废旧回调
         self._lan_ip = "10.144.0.3"
         self._lan_members = []          # 真实成员由联机内核填充
         self._lan_netname = ""
@@ -1496,11 +1502,16 @@ class MainRing(QWidget):
         if sel == 0:
             hits += [r for _, r in getattr(self, "_home_cards", [])]
             hits += [r for _, r in getattr(self, "_home_opts", [])]
+            if getattr(self, "_home_back", None) is not None:
+                hits.append(self._home_back)
         elif sel == 1:
             hits += list(getattr(self, "_cln_btns", []))
             hits += [r for _, r in getattr(self, "_cln_checks", [])]
-            if getattr(self, "_cln_rescan_btn", None) is not None:
-                hits.append(self._cln_rescan_btn)
+            for r in (getattr(self, "_cln_rescan_btn", None),
+                      getattr(self, "_cln_sel_all_btn", None),
+                      getattr(self, "_cln_sel_safe_btn", None)):
+                if r is not None:
+                    hits.append(r)
             if getattr(self, "_clean_confirm_btns", None):
                 hits += list(self._clean_confirm_btns)
         elif sel == 2:
@@ -1609,13 +1620,6 @@ class MainRing(QWidget):
         self._S = ns
         self._cx = w / 2.0
         self._cy = h / 2.0
-
-    def keyPressEvent(self, ev):
-        if ev.key() == Qt.Key_Escape and getattr(self, "_is_fullscreen", False):
-            self._toggle_fullscreen()
-            ev.accept()
-            return
-        super().keyPressEvent(ev)
 
     def _toggle_fullscreen(self):
         """进入/退出共享画面全屏。"""
@@ -4317,8 +4321,12 @@ class MainRing(QWidget):
         def rescan():
             import time as _t
             _t.sleep(5)
-            self._apps_loaded = False
-            self._load_apps_async()
+
+            def _apply():
+                self._apps_loaded = False
+                self._load_apps_async()
+            # 扫完列表的状态改动回到主线程做
+            self._post_ui(_apply)
 
         threading.Thread(target=rescan, daemon=True).start()
 
@@ -4673,8 +4681,13 @@ class MainRing(QWidget):
                 procs.append((r[0], kb // 1024))
             procs.sort(key=lambda x: -x[1])
             if procs:
-                self._mem_procs = procs[:10]
-                self.update()
+                top = procs[:10]
+
+                def _apply():
+                    self._mem_procs = top
+                    self.update()
+                # 后台线程只读 tasklist，结果切回主线程再改界面状态
+                self._post_ui(_apply)
         except Exception:                              # noqa: BLE001
             pass
 
@@ -4733,6 +4746,16 @@ class MainRing(QWidget):
             self.update()
 
             def work():
+                # 后台线程不直接碰 QWidget：进度/完成都经 _ui_call 排队回主线程
+                import time as _mt
+                _last = [0.0]
+
+                def repaint(force=False):
+                    now = _mt.monotonic()
+                    if force or now - _last[0] >= 0.05:
+                        _last[0] = now
+                        self._post_ui(self.update)
+
                 try:
                     from downloader import download, human_bytes, human_speed
 
@@ -4745,7 +4768,7 @@ class MainRing(QWidget):
                         sp = s.get("speed") or 0
                         if sp:
                             tk["speed"] = human_speed(sp)
-                        self.update()
+                        repaint()
 
                     ok, _msg = download(url, path, on_progress=prog,
                                         cancel=lambda: tk["_cancel"])
@@ -4756,9 +4779,10 @@ class MainRing(QWidget):
                 except Exception as exc:               # noqa: BLE001
                     tk["state"] = "失败"
                     tk["speed"] = str(exc)[:24]
-                self.update()
+                repaint(True)
 
-            threading.Thread(target=work, daemon=True).start()
+            threading.Thread(target=work, name="YuhubDownload",
+                             daemon=True).start()
         except Exception as exc:                       # noqa: BLE001
             self._set_toast("下载启动失败：%s" % exc)
 
@@ -4816,7 +4840,7 @@ class MainRing(QWidget):
                 warmup.STATE["nodes"] = dict(out)
             except Exception:                          # noqa: BLE001
                 pass
-            self.update()
+            self._post_ui(self.update)
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -4993,6 +5017,21 @@ class MainRing(QWidget):
                 kind = "info"
         self._toast_kind = kind
         self.update()
+
+    def _invoke_ui(self, fn):
+        """在主线程执行后台线程投递的 UI 回调（异常不外抛，避免打断事件循环）。"""
+        try:
+            if callable(fn):
+                fn()
+        except Exception:                              # noqa: BLE001
+            pass
+
+    def _post_ui(self, fn):
+        """线程安全地请求主线程执行 fn（从主线程调用也无害，只是延后一轮事件）。"""
+        try:
+            self._ui_call.emit(fn)
+        except Exception:                              # noqa: BLE001
+            pass
 
     def _sync_opt_states(self, instant=False):
         """把首页选项的开关同步成系统真实状态（SAC / 开机自启）。
@@ -6697,6 +6736,11 @@ class MainRing(QWidget):
         self._cancel_flight()
         _tray_log("closeEvent: real quit")
         try:
+            self._lan_seq += 1          # 作废还在后台加入房间的回调
+            self._lan_joining = False
+        except Exception:                              # noqa: BLE001
+            pass
+        try:
             if getattr(self, "_tray", None) is not None:
                 self._tray.hide()
         except Exception:                              # noqa: BLE001
@@ -6764,6 +6808,8 @@ class MainRing(QWidget):
 
     def _toggle_lan(self):
         if self._lan_on:
+            self._lan_seq += 1
+            self._lan_joining = False
             try:
                 if self._tier is not None:
                     self._tier.stop()
@@ -6788,6 +6834,9 @@ class MainRing(QWidget):
             self._room_log_clear()          # 退出房间：房间记录不保留
             self._set_toast("已退出房间")
             return
+        if getattr(self, "_lan_joining", False):
+            self._set_toast("正在加入房间，请稍候…")
+            return
         if not self._nickname:
             self._open_input("nick")
             return
@@ -6802,13 +6851,19 @@ class MainRing(QWidget):
             self._set_toast("房间密码至少 4 个字符（所有人填同一个）")
             return
         import threading
+        self._lan_seq += 1
+        seq = self._lan_seq
+        self._lan_joining = True
         self._set_toast("正在加入房间…")
 
         def work():
             try:
                 from etier import EasyTier
-                # 把 etier 的阶段日志接进链路日志（没有它，卡在哪完全看不见）
-                _elog = lambda m: (self._lan_log.append(str(m)), self.update())  # noqa: E731
+                # 把 etier 的阶段日志接进链路日志（回调可能来自等联内核线程，
+                # 一律经 _post_ui 回主线程改界面）
+                def _elog(m):
+                    self._post_ui(lambda m=m: (self._lan_log.append(str(m)),
+                                               self.update()))
                 t = EasyTier(on_log=_elog)
                 _node = ""
                 _servers = None
@@ -6849,47 +6904,77 @@ class MainRing(QWidget):
                                  hostname=self._nickname, node=_node,
                                  servers=_servers)
                 if not ok:
-                    self._lan_log.append("联机失败：%s" % ip)
-                    self._set_toast("加入失败：%s" % ip)
-                    self.update()
+                    self._post_ui(lambda ip=ip: (self._lan_log.append(
+                        "联机失败：%s" % ip), self._finish_join_fail(seq, ip)))
                     return
-                if ip:
-                    self._lan_ip = ip            # 用真实的虚拟 IP（不是写死的 10.144.0.3）
-                self._tier = t
-                self._lan_on = True
+                beacon = None
+                feed = None
+                tracker = None
                 try:
                     import etier as _et
-                    _log = lambda m: self._lan_log.append(str(m))   # noqa: E731
+                    _log = lambda m: self._post_ui(           # noqa: E731
+                        lambda m=m: (self._lan_log.append(str(m)), self.update()))
                     # 必须用本次实际分配的 rpc 端口（不是常量），否则 core 成员表连不上
                     try:
                         _rp = int(t.rpc_port())
                     except Exception:              # noqa: BLE001
                         _rp = int(getattr(_et, "RPC_PORT", 0) or 0)
-                    beacon = _et.NickBeacon(self._lan_ip, self._nickname or "我",
+                    beacon = _et.NickBeacon(ip if ip else self._lan_ip,
+                                            self._nickname or "我",
                                             on_log=_log)
                     beacon.start()
                     feed = _et.CorePeerFeed(rpc_port=_rp, on_log=_log)
                     feed.start()                  # 旧页有 start；不启动就永远没成员表
-                    self._lan_beacon = beacon
-                    self._lan_feed = feed
-                    self._lan_tracker = _et.MemberTracker(
-                        self._lan_ip, name_lookup=beacon.get_info, on_log=_log,
+                    tracker = _et.MemberTracker(
+                        ip if ip else self._lan_ip, name_lookup=beacon.get_info,
+                        on_log=_log,
                         alive_hints=(lambda: (beacon.live_peers() or {}).keys(),
                                      lambda: (feed.by_ip() or {}).keys()),
                         name_hint=feed.hostname_of,
                         quality_hint=feed.quality_map)
-                    self._lan_tracker.start()
+                    tracker.start()
                 except Exception as exc:           # noqa: BLE001
-                    self._lan_tracker = None
-                    self._lan_log.append("成员跟踪启动失败：%s" % exc)
-                self._lan_members = [{"name": (self._nickname or "我") + "（我）",
-                                      "ip": self._lan_ip, "ping": "0 ms"}]
-                self._set_toast("已加入房间 %s" % self._room_code)
-            except Exception as exc:                   # noqa: BLE001
-                self._set_toast("加入失败：%s" % exc)
-            self.update()
+                    tracker = None
+                    self._post_ui(lambda exc=exc: self._lan_log.append(
+                        "成员跟踪启动失败：%s" % exc))
+                self._post_ui(lambda: self._finish_join_ok(
+                    seq, t, ip, beacon, feed, tracker))
+            except Exception as exc:               # noqa: BLE001
+                self._post_ui(lambda exc=exc: self._finish_join_fail(seq, str(exc)))
 
-        threading.Thread(target=work, daemon=True).start()
+        threading.Thread(target=work, name="YuhubLanJoin", daemon=True).start()
+
+    def _finish_join_fail(self, seq, msg):
+        """主线程：加入失败收尾（过期代号忽略）。"""
+        if seq != self._lan_seq:
+            return
+        self._lan_joining = False
+        self._set_toast("加入失败：%s" % msg)
+        self.update()
+
+    def _finish_join_ok(self, seq, tier, ip, beacon, feed, tracker):
+        """主线程：加入成功，把后台创建的对象挂到界面状态并提示。"""
+        if seq != self._lan_seq or getattr(self, "_quitting", False):
+            # 用户在加入过程中退出了房间/关了软件：停掉刚起来的链路，不留孤儿进程
+            for obj in (tracker, beacon, tier):
+                try:
+                    if obj is not None:
+                        obj.stop()
+                except Exception:                  # noqa: BLE001
+                    pass
+            return
+        self._lan_joining = False
+        if ip:
+            self._lan_ip = ip            # 用真实的虚拟 IP（不是写死的 10.144.0.3）
+        self._tier = tier
+        self._lan_on = True
+        self._lan_beacon = beacon
+        self._lan_feed = feed
+        self._lan_tracker = tracker
+        self._lan_members = [{"name": (self._nickname or "我") + "（我）",
+                              "ip": self._lan_ip, "ping": "0 ms"}]
+        self._set_toast("已加入房间 %s" % self._room_code)
+        self.update()
 
     def _paint_about(self, p):
         p.setPen(Qt.NoPen)
@@ -7283,6 +7368,11 @@ class MainRing(QWidget):
                 if len(self._input_buf) < 4096:
                     self._input_buf += ev.text()
                 self.update()
+            ev.accept()
+            return
+        # 共享画面全屏时 Esc 退出（之前独立方法被这里覆盖，键盘 Esc 全屏退出失效）
+        if ev.key() == Qt.Key_Escape and getattr(self, "_is_fullscreen", False):
+            self._toggle_fullscreen()
             ev.accept()
             return
         super().keyPressEvent(ev)
